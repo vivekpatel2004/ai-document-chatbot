@@ -129,10 +129,62 @@ def _row_to_dict(row, description):
     return {column[0]: value for column, value in zip(description, row)}
 
 
+_REQUIRED_TABLES = {
+    "conversations",
+    "documents",
+    "chunks",
+    "messages",
+    "users",
+    "sessions",
+    "conversation_documents",
+}
+_REQUIRED_INDEXES = {
+    "idx_documents_conversation",
+    "idx_chunks_document",
+    "idx_messages_conversation",
+    "idx_conversations_updated",
+    "idx_sessions_expiry",
+    "idx_conversations_owner",
+    "idx_documents_owner",
+    "idx_documents_owner_hash",
+    "idx_conversation_documents_owner",
+}
+
+
+def _schema_is_current(conn) -> bool:
+    """Return True if all tables, indexes, and migrated columns already exist."""
+    rows = conn.execute(
+        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index')"
+    ).fetchall()
+    tables: dict[str, str] = {}
+    indexes: set[str] = set()
+    for row_type, name, sql in rows:
+        if row_type == "table":
+            tables[name] = sql or ""
+        elif row_type == "index":
+            indexes.add(name)
+
+    if not _REQUIRED_TABLES.issubset(tables) or not _REQUIRED_INDEXES.issubset(indexes):
+        return False
+    if not re.search(r"\bowner_id\b", tables["conversations"], re.IGNORECASE):
+        return False
+    if not re.search(r"\bowner_id\b", tables["documents"], re.IGNORECASE):
+        return False
+    if not re.search(r"\bcontent_hash\b", tables["documents"], re.IGNORECASE):
+        return False
+    if not re.search(r"\bembedding_model\b", tables["chunks"], re.IGNORECASE):
+        return False
+    return True
+
+
 def init_db():
     with get_db() as conn:
         if current_provider() == "sqlite":
             conn.execute("PRAGMA journal_mode = WAL")
+        # Fast lock-free check avoids holding a BEGIN IMMEDIATE write lock on
+        # Turso during concurrent serverless cold starts.
+        if _schema_is_current(conn):
+            return
         # A write lock serializes concurrent startup migrations on both
         # SQLite and hosted SQLite-compatible providers.
         conn.execute("BEGIN IMMEDIATE")

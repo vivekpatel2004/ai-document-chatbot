@@ -488,6 +488,47 @@ class DatabaseConnectionTests(unittest.TestCase):
             for suffix in ("", "-wal", "-shm"):
                 Path(f"{path}{suffix}").unlink(missing_ok=True)
 
+    def test_init_db_skips_begin_immediate_when_schema_is_current(self):
+        path = Path(tempfile.gettempdir()) / f"chatbot-init-fast-{os.getpid()}.sqlite3"
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{path}{suffix}").unlink(missing_ok=True)
+        statements = []
+
+        class RecordingConnection:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def execute(self, query, params=()):
+                statements.append(query.strip())
+                return self.connection.execute(query, params)
+
+            def commit(self):
+                self.connection.commit()
+
+            def rollback(self):
+                self.connection.rollback()
+
+            def close(self):
+                self.connection.close()
+
+        try:
+            with patch.dict(os.environ, {
+                "DATABASE_PROVIDER": "sqlite", "DATABASE_URL": "", "DB_PATH": str(path),
+            }), patch.object(db_connection, "DB_PATH", path):
+                database.init_db()
+                statements.clear()
+                with patch.object(
+                    db_connection,
+                    "_open_connection",
+                    side_effect=lambda: RecordingConnection(sqlite3.connect(str(path))),
+                ):
+                    database.init_db()
+            self.assertFalse(any("BEGIN IMMEDIATE" in sql for sql in statements))
+            self.assertTrue(any("sqlite_master" in sql for sql in statements))
+        finally:
+            for suffix in ("", "-wal", "-shm"):
+                Path(f"{path}{suffix}").unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()
