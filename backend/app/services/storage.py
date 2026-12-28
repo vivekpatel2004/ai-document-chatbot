@@ -33,6 +33,63 @@ class StorageConfigurationError(StorageError):
     """Storage provider configuration is incomplete or invalid."""
 
 
+_R2_ACCOUNT_ID_PATTERN = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+
+
+def _is_vercel() -> bool:
+    return bool(os.getenv("VERCEL", "").strip())
+
+
+def _validate_r2_environment() -> dict[str, str]:
+    """Validate all R2/B2 settings once without exposing secret values."""
+    account_id = os.getenv("R2_ACCOUNT_ID", "").strip()
+    access_key = os.getenv("R2_ACCESS_KEY_ID", "").strip()
+    secret_key = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
+    bucket = os.getenv("R2_BUCKET_NAME", "").strip()
+    endpoint = os.getenv("R2_ENDPOINT", "").strip()
+
+    missing = [
+        name for name, value in (
+            ("R2_ACCESS_KEY_ID", access_key),
+            ("R2_SECRET_ACCESS_KEY", secret_key),
+            ("R2_BUCKET_NAME", bucket),
+        ) if not value
+    ]
+    if not endpoint and not account_id:
+        missing.append("R2_ENDPOINT (or R2_ACCOUNT_ID for Cloudflare R2)")
+    if missing:
+        raise StorageConfigurationError(
+            "Missing R2 storage configuration: " + ", ".join(missing)
+        )
+
+    if not endpoint:
+        if not _R2_ACCOUNT_ID_PATTERN.fullmatch(account_id):
+            raise StorageConfigurationError("R2_ACCOUNT_ID has an invalid format.")
+        endpoint = f"https://{account_id}.r2.cloudflarestorage.com"
+
+    parsed = urlsplit(endpoint)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+    ):
+        raise StorageConfigurationError("R2_ENDPOINT must be a valid HTTPS endpoint.")
+
+    normalized_endpoint = endpoint.rstrip("/")
+    signing_region = _signing_region(normalized_endpoint)
+    return {
+        "endpoint": normalized_endpoint,
+        "access_key": access_key,
+        "secret_key": secret_key,
+        "bucket": bucket,
+        "region": signing_region,
+    }
+
+
 def _signing_region(endpoint: str) -> str:
     """Use B2's endpoint region while preserving R2's required ``auto``."""
     host = (urlsplit(endpoint).hostname or "").lower()
@@ -158,43 +215,23 @@ class R2Storage:
 
     @classmethod
     def from_environment(cls) -> "R2Storage":
-        account_id = os.getenv("R2_ACCOUNT_ID", "").strip()
-        access_key = os.getenv("R2_ACCESS_KEY_ID", "").strip()
-        secret_key = os.getenv("R2_SECRET_ACCESS_KEY", "").strip()
-        bucket = os.getenv("R2_BUCKET_NAME", "").strip()
-        endpoint = os.getenv("R2_ENDPOINT", "").strip()
-
-        missing = [
-            name for name, value in (
-                ("R2_ACCESS_KEY_ID", access_key),
-                ("R2_SECRET_ACCESS_KEY", secret_key),
-                ("R2_BUCKET_NAME", bucket),
-            ) if not value
-        ]
-        if not endpoint and not account_id:
-            missing.append("R2_ENDPOINT (or R2_ACCOUNT_ID for Cloudflare R2)")
-        if missing:
-            raise StorageConfigurationError(
-                "Missing R2 storage configuration: " + ", ".join(missing)
-            )
-        if not endpoint:
-            endpoint = f"https://{account_id}.r2.cloudflarestorage.com"
-        parsed_endpoint = urlsplit(endpoint)
-        if parsed_endpoint.scheme != "https" or not parsed_endpoint.hostname:
-            raise StorageConfigurationError("R2_ENDPOINT must be a valid HTTPS endpoint.")
-        signing_region = _signing_region(endpoint)
-
+        config = _validate_r2_environment()
         try:
             import boto3
             from botocore.config import Config
 
             client = boto3.client(
                 "s3",
-                endpoint_url=endpoint,
-                aws_access_key_id=access_key,
-                aws_secret_access_key=secret_key,
-                region_name=signing_region,
-                config=Config(signature_version="s3v4"),
+                endpoint_url=config["endpoint"],
+                aws_access_key_id=config["access_key"],
+                aws_secret_access_key=config["secret_key"],
+                region_name=config["region"],
+                config=Config(
+                    signature_version="s3v4",
+                    connect_timeout=5,
+                    read_timeout=15,
+                    retries={"max_attempts": 2, "mode": "standard"},
+                ),
             )
         except StorageError:
             raise
@@ -202,7 +239,7 @@ class R2Storage:
             raise StorageConfigurationError(
                 "Unable to initialize Cloudflare R2 storage."
             ) from None
-        return cls(client, bucket)
+        return cls(client, config["bucket"])
 
     def locator(self, key: str) -> str:
         return R2_LOCATOR_PREFIX + _validated_object_key(key)
@@ -273,12 +310,43 @@ _storage_cache: dict[str, LocalStorage | R2Storage] = {}
 _storage_lock = threading.Lock()
 
 
-def get_storage() -> LocalStorage | R2Storage:
-    provider = os.getenv("STORAGE_PROVIDER", "local").strip().lower() or "local"
-    if provider not in {"local", "r2"}:
+def _resolve_storage_provider() -> str:
+    raw_provider = os.getenv("STORAGE_PROVIDER", "").strip().lower()
+    if raw_provider == "r2":
+        return "r2"
+    if raw_provider == "local":
+        if _is_vercel():
+            raise StorageConfigurationError(
+                "STORAGE_PROVIDER=local is not supported on Vercel. "
+                "Configure STORAGE_PROVIDER=r2 with Cloudflare R2 credentials."
+            )
+        return "local"
+    if raw_provider:
         raise StorageConfigurationError(
             "STORAGE_PROVIDER must be either 'local' or 'r2'."
         )
+
+    # STORAGE_PROVIDER is unset or empty.
+    if _is_vercel():
+        _validate_r2_environment()
+        return "r2"
+    return "local"
+
+
+def storage_status() -> tuple[bool, str]:
+    """Validate storage configuration without network calls or secret exposure."""
+    try:
+        provider = _resolve_storage_provider()
+        if provider == "local":
+            return True, "local"
+        _validate_r2_environment()
+        return True, "r2"
+    except StorageConfigurationError:
+        return False, "misconfigured"
+
+
+def get_storage() -> LocalStorage | R2Storage:
+    provider = _resolve_storage_provider()
     with _storage_lock:
         storage = _storage_cache.get(provider)
         if storage is None:
@@ -300,6 +368,10 @@ def storage_for_locator(locator: str) -> LocalStorage | R2Storage:
                 storage = R2Storage.from_environment()
                 _storage_cache["r2"] = storage
             return storage
+    if _is_vercel():
+        raise StorageConfigurationError(
+            "Local document storage is not available on Vercel."
+        )
     with _storage_lock:
         storage = _storage_cache.get("local")
         if storage is None:

@@ -1,6 +1,10 @@
 
+import asyncio
 import logging
 import os
+import threading
+import time
+import weakref
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -85,13 +89,14 @@ async def lifespan(app: FastAPI):
                     target,
                     source,
                 )
-            if os.getenv("SKIP_STARTUP_DB_INIT", "").strip().lower() in {"1", "true", "yes"}:
-                logger.info("Skipping startup DB init (SKIP_STARTUP_DB_INIT enabled).")
-            else:
-                init_db()
-                logger.info("Database initialized successfully.")
-        except Exception:
-            logger.exception("Database initialization failed.")
+            init_db()
+            logger.info("Database initialized successfully.")
+        except Exception as exc:
+            logger.exception(
+                "Database initialization failed (runtime=%s, error_type=%s).",
+                "vercel" if os.getenv("VERCEL") else "local",
+                type(exc).__name__,
+            )
             raise
         yield
     finally:
@@ -204,8 +209,92 @@ app.include_router(
 )
 
 # --------------------------------------------------
-# Health check
+# Health check endpoints
 # --------------------------------------------------
+
+_HEALTH_CACHE_TTL_SECONDS = 15.0
+_READY_CACHE_TTL_SECONDS = 5.0
+_HEALTH_DB_TIMEOUT_SECONDS = 5.0
+_health_cache_lock = threading.Lock()
+_health_cache: dict[str, tuple[float, bool]] = {}
+_health_inflight_locks: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+_health_active_pings: set[str] = set()
+
+
+def _ping_database() -> None:
+    with get_connection() as conn:
+        conn.execute("SELECT 1").fetchone()
+
+
+def _get_health_inflight_lock(cache_key: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _health_cache_lock:
+        loop_locks = _health_inflight_locks.get(loop)
+        if loop_locks is None:
+            loop_locks = {}
+            _health_inflight_locks[loop] = loop_locks
+        lock = loop_locks.get(cache_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            loop_locks[cache_key] = lock
+        return lock
+
+
+def _run_bounded_ping(cache_key: str) -> bool:
+    """Run _ping_database while guarding against overlapping stuck workers."""
+    try:
+        _ping_database()
+        return True
+    finally:
+        with _health_cache_lock:
+            _health_active_pings.discard(cache_key)
+
+
+async def _check_database_ready(cache_key: str, ttl_seconds: float) -> bool:
+    from starlette.concurrency import run_in_threadpool
+
+    now = time.monotonic()
+    with _health_cache_lock:
+        cached = _health_cache.get(cache_key)
+        if cached is not None and cached[0] > now and cached[1]:
+            return True
+
+    # Single-flight guard per event loop & cache key prevents cache stampedes.
+    async with _get_health_inflight_lock(cache_key):
+        now = time.monotonic()
+        with _health_cache_lock:
+            cached = _health_cache.get(cache_key)
+            if cached is not None and cached[0] > now and cached[1]:
+                return True
+            if cache_key in _health_active_pings:
+                # A prior timed-out worker thread is still running; do not
+                # spawn another blocked worker thread.
+                return False
+            _health_active_pings.add(cache_key)
+
+        try:
+            await asyncio.wait_for(
+                run_in_threadpool(_run_bounded_ping, cache_key),
+                timeout=_HEALTH_DB_TIMEOUT_SECONDS,
+            )
+            with _health_cache_lock:
+                _health_cache[cache_key] = (time.monotonic() + ttl_seconds, True)
+            return True
+        except Exception:
+            logger.exception("Health check database ping failed.")
+            with _health_cache_lock:
+                _health_cache.pop(cache_key, None)
+            return False
+
+
+def clear_health_cache() -> None:
+    with _health_cache_lock:
+        _health_cache.clear()
+        _health_inflight_locks.clear()
+        _health_active_pings.clear()
+
 
 @app.get("/", tags=["Health"])
 async def root():
@@ -216,31 +305,54 @@ async def root():
     }
 
 
+@app.get("/api/health/live", tags=["Health"])
+async def health_live():
+    return {
+        "success": True,
+        "status": "alive",
+        "service": "AI Document Chatbot API",
+    }
+
+
+@app.get("/api/health/ready", tags=["Health"])
+async def health_ready():
+    from app.services.storage import storage_status
+
+    db_ok = await _check_database_ready("ready", _READY_CACHE_TTL_SECONDS)
+    storage_ok, storage_state = storage_status()
+    ready = db_ok and storage_ok
+
+    payload = {
+        "success": ready,
+        "status": "ready" if ready else "degraded",
+        "service": "AI Document Chatbot API",
+        "checks": {
+            "database": "ok" if db_ok else "unavailable",
+            "storage": "ok" if storage_ok else storage_state,
+        },
+    }
+    if ready:
+        return payload
+    return JSONResponse(status_code=503, content=payload)
+
+
 @app.get("/api/health", tags=["Health"])
 async def health_check():
-    from starlette.concurrency import run_in_threadpool
-
-    def _ping_db() -> None:
-        with get_connection() as conn:
-            conn.execute("SELECT 1").fetchone()
-
-    try:
-        await run_in_threadpool(_ping_db)
+    db_ok = await _check_database_ready("health", _HEALTH_CACHE_TTL_SECONDS)
+    if db_ok:
         return {
             "success": True,
             "status": "healthy",
             "service": "AI Document Chatbot API",
         }
-    except Exception:
-        logger.exception("Health check database ping failed.")
-        return JSONResponse(
-            status_code=503,
-            content={
-                "success": False,
-                "status": "degraded",
-                "service": "AI Document Chatbot API",
-            },
-        )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "success": False,
+            "status": "degraded",
+            "service": "AI Document Chatbot API",
+        },
+    )
 
 # --------------------------------------------------
 # HTTP exception handler

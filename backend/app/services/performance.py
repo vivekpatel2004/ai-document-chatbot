@@ -3,6 +3,7 @@
 import logging
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -14,9 +15,12 @@ _current_trace: ContextVar["RequestPerformance | None"] = ContextVar(
 
 
 class RequestPerformance:
-    def __init__(self, method: str, path: str) -> None:
+    def __init__(self, method: str, path: str, request_id: str | None = None) -> None:
+        self.request_id = request_id or uuid.uuid4().hex[:12]
         self.method = method
         self.path = path
+        self.status_code = 0
+        self.error_category = "none"
         self.started = time.perf_counter()
         self.stages_ms: dict[str, float] = {}
         self.database_operations = 0
@@ -85,10 +89,37 @@ class PerformanceLoggingMiddleware:
             scope.get("method", "?"), scope.get("path", "?")
         )
         token = _current_trace.set(trace)
+
+        async def send_with_request_id(message):
+            if message.get("type") == "http.response.start":
+                trace.status_code = int(message.get("status", 0))
+                if trace.status_code >= 500:
+                    trace.error_category = "server_error"
+                elif trace.status_code >= 400:
+                    trace.error_category = "client_error"
+                headers = list(message.get("headers") or [])
+                existing_id = next(
+                    (value for key, value in headers if key.lower() == b"x-request-id" and value),
+                    None,
+                )
+                if existing_id:
+                    try:
+                        trace.request_id = existing_id.decode("ascii")
+                    except UnicodeDecodeError:
+                        pass
+                else:
+                    headers.append((b"x-request-id", trace.request_id.encode("ascii")))
+                message = {**message, "headers": headers}
+            await send(message)
+
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, send_with_request_id)
+        except Exception as exc:
+            trace.error_category = type(exc).__name__
+            raise
         finally:
             total_ms = (time.perf_counter() - trace.started) * 1000
+            outcome = "error" if (trace.status_code >= 400 or trace.error_category != "none") else "ok"
             statement_metrics = {
                 label: {
                     "count": count,
@@ -98,11 +129,16 @@ class PerformanceLoggingMiddleware:
                 for label, count in trace.database_statement_counts.items()
             }
             logger.info(
-                "request_timing method=%s path=%s total_ms=%.1f "
+                "request_timing request_id=%s method=%s path=%s status=%d outcome=%s "
+                "error_category=%s total_ms=%.1f "
                 "database_operations=%d database_statement_metrics=%s "
                 "database_pipeline_batches=%d database_pipeline_statements=%d stages_ms=%s",
+                trace.request_id,
                 trace.method,
                 trace.path,
+                trace.status_code,
+                outcome,
+                trace.error_category,
                 total_ms,
                 trace.database_operations,
                 statement_metrics,

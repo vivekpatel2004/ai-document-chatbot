@@ -54,6 +54,60 @@ class PerformanceTimingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(trace.database_statement_counts, {"update_messages": 1})
         self.assertGreaterEqual(trace.stages_ms["db_statement:update_messages"], 0.0)
 
+    async def test_middleware_preserves_existing_request_id_without_duplicating(self):
+        async def application(scope, receive, send):
+            await send({
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"X-Request-Id", b"upstream-id-123")],
+            })
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        app = PerformanceLoggingMiddleware(application)
+        messages = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        with self.assertLogs("app.performance", level="INFO") as captured:
+            await app({"type": "http", "method": "GET", "path": "/test"}, receive, send)
+
+        request_id_headers = [
+            value for key, value in messages[0]["headers"] if key.lower() == b"x-request-id"
+        ]
+        self.assertEqual(request_id_headers, [b"upstream-id-123"])
+        self.assertIn("request_id=upstream-id-123", captured.output[0])
+
+    async def test_middleware_generates_request_id_when_missing(self):
+        async def application(scope, receive, send):
+            await send({
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [],
+            })
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        app = PerformanceLoggingMiddleware(application)
+        messages = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        with self.assertLogs("app.performance", level="INFO"):
+            await app({"type": "http", "method": "GET", "path": "/test"}, receive, send)
+
+        request_id_headers = [
+            value for key, value in messages[0]["headers"] if key.lower() == b"x-request-id"
+        ]
+        self.assertEqual(len(request_id_headers), 1)
+        self.assertTrue(len(request_id_headers[0]) > 0)
+
 
 if __name__ == "__main__":
     unittest.main()

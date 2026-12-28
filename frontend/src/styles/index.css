@@ -52,6 +52,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .auth-subtitle { margin: 0 0 29px; color: var(--muted); font-size: 14px; }
 .auth-form { display: grid; gap: 17px; }
 .auth-form label, .settings-fields label { display: grid; gap: 7px; color: var(--text); font-size: 12px; font-weight: 600; }
+.auth-field { display: grid; gap: 7px; }
+.password-field { position: relative; display: flex; align-items: center; }
+.password-field input { padding-right: 44px; }
+.password-toggle { position: absolute; right: 6px; width: 34px; height: 34px; display: grid; place-items: center; border-radius: 7px; color: var(--muted); transition: color .15s, background .15s; }
+.password-toggle:hover { color: var(--text); background: var(--surface-soft); }
+.field-hint { color: var(--quiet); font-size: 11px; line-height: 1.4; }
+.field-error { color: var(--danger); font-size: 11px; line-height: 1.4; }
 .auth-form input, .settings-fields input { width: 100%; height: 46px; padding: 0 13px; border: 1px solid var(--line-strong); border-radius: 9px; background: var(--surface); color: var(--text); font-size: 13px; transition: border-color .16s, box-shadow .16s; }
 .auth-form input::placeholder { color: var(--quiet); }
 .auth-form input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb,var(--accent) 13%,transparent); outline: 0; }

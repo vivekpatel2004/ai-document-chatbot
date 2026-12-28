@@ -79,6 +79,119 @@ class DatabaseConnectionTests(unittest.TestCase):
                 with get_connection():
                     pass
 
+    def test_local_without_database_provider_defaults_to_sqlite(self):
+        env = {
+            "VERCEL": "",
+            "DATABASE_PROVIDER": "",
+            "DATABASE_URL": "",
+        }
+        with patch.dict(os.environ, env):
+            self.assertEqual(db_connection.current_provider(), "sqlite")
+
+    def test_vercel_without_provider_or_turso_url_raises_config_error(self):
+        with patch.dict(os.environ, {
+            "VERCEL": "1",
+            "DATABASE_PROVIDER": "",
+            "DATABASE_URL": "",
+            "DATABASE_AUTH_TOKEN": "",
+            "TURSO_AUTH_TOKEN": "",
+        }):
+            with self.assertRaisesRegex(ValueError, "Database configuration is missing on Vercel"):
+                db_connection.current_provider()
+            with self.assertRaisesRegex(ValueError, "Database configuration is missing on Vercel"):
+                with get_connection():
+                    pass
+
+    def test_vercel_rejects_explicit_sqlite_provider(self):
+        with patch.dict(os.environ, {
+            "VERCEL": "1",
+            "DATABASE_PROVIDER": "sqlite",
+            "DATABASE_URL": "",
+        }):
+            with self.assertRaisesRegex(ValueError, "DATABASE_PROVIDER=sqlite is not supported on Vercel"):
+                db_connection.current_provider()
+
+    def test_vercel_with_turso_url_infers_turso_without_provider(self):
+        with patch.dict(os.environ, {
+            "VERCEL": "1",
+            "DATABASE_PROVIDER": "",
+            "DATABASE_URL": "libsql://preview-db.turso.io",
+            "DATABASE_AUTH_TOKEN": "test-token",
+        }):
+            self.assertEqual(db_connection.current_provider(), "turso")
+            provider, target, source = db_connection.connection_target()
+            self.assertEqual((provider, target, source), ("Turso", "preview-db.turso.io", "DATABASE_URL"))
+
+    def test_vercel_with_turso_url_and_missing_token_raises_clear_error(self):
+        with patch.dict(os.environ, {
+            "VERCEL": "1",
+            "DATABASE_PROVIDER": "",
+            "DATABASE_URL": "libsql://preview-db.turso.io",
+            "DATABASE_AUTH_TOKEN": "",
+            "TURSO_AUTH_TOKEN": "",
+        }):
+            with self.assertRaisesRegex(ValueError, "DATABASE_AUTH_TOKEN"):
+                with get_connection():
+                    pass
+
+    def test_turso_rejects_invalid_url_scheme(self):
+        for invalid_url in ("sqlite:///local.db", "libsqls://preview-db.turso.io"):
+            with self.subTest(url=invalid_url):
+                with patch.dict(os.environ, {
+                    "DATABASE_PROVIDER": "turso",
+                    "DATABASE_URL": invalid_url,
+                    "DATABASE_AUTH_TOKEN": "test-token",
+                }):
+                    with self.assertRaisesRegex(ValueError, "libsql://, turso://, or https://"):
+                        with get_connection():
+                            pass
+
+    def test_vercel_with_turso_scheme_infers_turso(self):
+        with patch.dict(os.environ, {
+            "VERCEL": "1",
+            "DATABASE_PROVIDER": "",
+            "DATABASE_URL": "turso://preview-db.turso.io",
+            "DATABASE_AUTH_TOKEN": "test-token",
+        }):
+            self.assertEqual(db_connection.current_provider(), "turso")
+            provider, target, source = db_connection.connection_target()
+            self.assertEqual((provider, target, source), ("Turso", "preview-db.turso.io", "DATABASE_URL"))
+
+    def test_turso_timeout_session_passes_timeout_to_urlopen(self):
+        import io
+        import json
+        import turso_serverless
+        import urllib.request
+
+        captured = {}
+
+        class FakeResponse:
+            def __init__(self, payload: bytes):
+                self._buf = io.BytesIO(payload)
+
+            def read(self):
+                return self._buf.read()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            captured["timeout"] = timeout
+            return FakeResponse(json.dumps({"results": []}).encode("utf-8"))
+
+        with patch.dict(os.environ, {"TURSO_HTTP_TIMEOUT_SECONDS": "7.5"}), patch.object(
+            urllib.request, "urlopen", side_effect=fake_urlopen
+        ):
+            conn = db_connection._connect_turso_with_timeout(
+                turso_serverless, "libsql://timeout-test.turso.io", "test-token"
+            )
+            conn._session._post("/v3/pipeline", {"requests": []})
+
+        self.assertEqual(captured["timeout"], 7.5)
+
     def test_turso_provider_uses_dbapi_connection_contract(self):
         path = Path(tempfile.gettempdir()) / f"turso-dbapi-contract-{os.getpid()}.sqlite3"
         for suffix in ("", "-wal", "-shm"):

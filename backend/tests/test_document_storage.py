@@ -18,6 +18,7 @@ from app.services.storage import (
     clear_storage_cache,
     get_storage,
     storage_for_locator,
+    storage_status,
 )
 
 
@@ -180,6 +181,101 @@ class DocumentStorageTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b"docx")
             temporary_path = path
         self.assertFalse(temporary_path.exists())
+
+    def test_vercel_without_storage_provider_or_r2_raises_config_error(self):
+        clear_storage_cache()
+        with patch.dict(os.environ, {
+            "VERCEL": "1",
+            "STORAGE_PROVIDER": "",
+            "R2_ACCOUNT_ID": "",
+            "R2_ACCESS_KEY_ID": "",
+            "R2_SECRET_ACCESS_KEY": "",
+            "R2_BUCKET_NAME": "",
+            "R2_ENDPOINT": "",
+        }, clear=False):
+            with self.assertRaises(StorageConfigurationError):
+                get_storage()
+            self.assertEqual(storage_status(), (False, "misconfigured"))
+
+    def test_vercel_rejects_explicit_local_storage(self):
+        clear_storage_cache()
+        with patch.dict(os.environ, {
+            "VERCEL": "1",
+            "STORAGE_PROVIDER": "local",
+        }, clear=False):
+            with self.assertRaises(StorageConfigurationError):
+                get_storage()
+            with self.assertRaises(StorageConfigurationError):
+                storage_for_locator("/var/task/uploads/old.pdf")
+            self.assertEqual(storage_status(), (False, "misconfigured"))
+
+    def test_vercel_with_r2_env_infers_r2_and_reports_ready(self):
+        clear_storage_cache()
+        with patch.dict(os.environ, {
+            "VERCEL": "1",
+            "STORAGE_PROVIDER": "",
+            "R2_ACCOUNT_ID": "",
+            "R2_ACCESS_KEY_ID": "test-key",
+            "R2_SECRET_ACCESS_KEY": "test-secret",
+            "R2_BUCKET_NAME": "test-bucket",
+            "R2_ENDPOINT": "https://example.r2.cloudflarestorage.com",
+        }, clear=False):
+            self.assertEqual(storage_status(), (True, "r2"))
+
+    def test_vercel_rejects_incomplete_r2_configuration(self):
+        clear_storage_cache()
+        # Only a single R2 variable set must NOT be inferred as valid R2.
+        incomplete_cases = [
+            {"R2_BUCKET_NAME": "only-bucket"},
+            {"R2_ACCESS_KEY_ID": "only-key", "R2_SECRET_ACCESS_KEY": "only-secret"},
+            {
+                "R2_ACCESS_KEY_ID": "test-key",
+                "R2_SECRET_ACCESS_KEY": "test-secret",
+                "R2_BUCKET_NAME": "test-bucket",
+                "R2_ENDPOINT": "http://insecure.example.com",
+            },
+        ]
+        base = {
+            "VERCEL": "1",
+            "STORAGE_PROVIDER": "",
+            "R2_ACCOUNT_ID": "",
+            "R2_ACCESS_KEY_ID": "",
+            "R2_SECRET_ACCESS_KEY": "",
+            "R2_BUCKET_NAME": "",
+            "R2_ENDPOINT": "",
+        }
+        for overrides in incomplete_cases:
+            with self.subTest(overrides=list(overrides.keys())):
+                with patch.dict(os.environ, {**base, **overrides}, clear=False):
+                    with self.assertRaises(StorageConfigurationError):
+                        get_storage()
+                    self.assertEqual(storage_status(), (False, "misconfigured"))
+
+    def test_r2_rejects_malformed_account_id_and_endpoint_parts(self):
+        clear_storage_cache()
+        base = {
+            "VERCEL": "1",
+            "STORAGE_PROVIDER": "r2",
+            "R2_ACCESS_KEY_ID": "test-key",
+            "R2_SECRET_ACCESS_KEY": "test-secret",
+            "R2_BUCKET_NAME": "test-bucket",
+            "R2_ACCOUNT_ID": "",
+            "R2_ENDPOINT": "",
+        }
+        bad_cases = [
+            {"R2_ACCOUNT_ID": "bad/id@evil"},
+            {"R2_ACCOUNT_ID": "short"},
+            {"R2_ENDPOINT": "https://user:pass@example.r2.cloudflarestorage.com"},
+            {"R2_ENDPOINT": "https://example.r2.cloudflarestorage.com/extra/path"},
+            {"R2_ENDPOINT": "https://example.r2.cloudflarestorage.com?foo=bar"},
+            {"R2_ENDPOINT": "https://example.r2.cloudflarestorage.com#frag"},
+        ]
+        for overrides in bad_cases:
+            with self.subTest(overrides=overrides):
+                with patch.dict(os.environ, {**base, **overrides}, clear=False):
+                    with self.assertRaises(StorageConfigurationError):
+                        R2Storage.from_environment()
+                    self.assertEqual(storage_status(), (False, "misconfigured"))
 
 
 if __name__ == "__main__":

@@ -29,11 +29,42 @@ _request_connection: ContextVar["_RequestConnection | None"] = ContextVar(
 )
 
 
+TURSO_URL_SCHEMES = {"libsql", "turso", "https"}
+
+
+def _is_vercel() -> bool:
+    return bool(os.getenv("VERCEL", "").strip())
+
+
+def _is_turso_url(url: str) -> bool:
+    return urlsplit(url.strip()).scheme.lower() in TURSO_URL_SCHEMES
+
+
 def _provider() -> str:
-    provider = os.getenv("DATABASE_PROVIDER", "sqlite").strip().lower()
-    if provider in {"sqlite", "turso", "libsql"}:
-        return "turso" if provider in {"turso", "libsql"} else "sqlite"
-    raise ValueError("DATABASE_PROVIDER must be 'sqlite' or 'turso'.")
+    raw_provider = os.getenv("DATABASE_PROVIDER", "").strip().lower()
+    if raw_provider in {"turso", "libsql"}:
+        return "turso"
+    if raw_provider == "sqlite":
+        if _is_vercel():
+            raise ValueError(
+                "DATABASE_PROVIDER=sqlite is not supported on Vercel. "
+                "Set DATABASE_PROVIDER=turso with DATABASE_URL and DATABASE_AUTH_TOKEN."
+            )
+        return "sqlite"
+    if raw_provider:
+        raise ValueError("DATABASE_PROVIDER must be 'sqlite' or 'turso'.")
+
+    # DATABASE_PROVIDER is unset or empty.
+    url = os.getenv("DATABASE_URL", "").strip()
+    if url and _is_turso_url(url):
+        return "turso"
+    if _is_vercel():
+        raise ValueError(
+            "Database configuration is missing on Vercel. "
+            "Set DATABASE_PROVIDER=turso, a Turso DATABASE_URL (libsql://, turso://, or https://), "
+            "and DATABASE_AUTH_TOKEN."
+        )
+    return "sqlite"
 
 
 def current_provider() -> str:
@@ -74,6 +105,74 @@ def _sqlite_path() -> Path:
     return Path(url)
 
 
+def _turso_http_timeout() -> float:
+    raw = os.getenv("TURSO_HTTP_TIMEOUT_SECONDS", "").strip()
+    if raw:
+        try:
+            value = float(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    return 10.0
+
+
+def _connect_turso_with_timeout(turso_serverless, url: str, auth_token: str):
+    """Connect to Turso with a per-session urllib timeout (no global patching)."""
+    timeout = _turso_http_timeout()
+    if not hasattr(turso_serverless, "Connection"):
+        return turso_serverless.connect(url, auth_token=auth_token)
+
+    try:
+        import http.client
+        import json
+        import urllib.error
+        import urllib.request
+        from turso_serverless.session import ProtocolError, Session
+    except ImportError:
+        return turso_serverless.connect(url, auth_token=auth_token)
+
+    class _TimeoutSession(Session):
+        def __init__(self, target_url: str, token: str, request_timeout: float) -> None:
+            super().__init__(target_url, auth_token=token)
+            self._timeout = request_timeout
+
+        def _post(self, path: str, body: dict) -> bytes:
+            full_url = f"{self._base_url}{path}"
+            data = json.dumps(body, allow_nan=False).encode("utf-8")
+            req = urllib.request.Request(
+                full_url, data=data, headers=self._headers(), method="POST"
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                    return resp.read()
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8", errors="replace")
+                self._reset_stream()
+                message = None
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        for key in ("error", "message"):
+                            if isinstance(parsed.get(key), str):
+                                message = parsed[key]
+                                break
+                except ValueError:
+                    pass
+                if message is not None:
+                    raise ProtocolError(f"HTTP status {exc.code}: {message}") from None
+                raise ProtocolError(f"HTTP status {exc.code}") from None
+            except urllib.error.URLError as exc:
+                self._reset_stream()
+                raise ProtocolError(f"request to {full_url} failed: {exc.reason}") from None
+            except (http.client.HTTPException, OSError) as exc:
+                self._reset_stream()
+                raise ProtocolError(f"request to {full_url} failed: {exc!r}") from None
+
+    session = _TimeoutSession(url, auth_token, timeout)
+    return turso_serverless.Connection(session)
+
+
 def _open_connection():
     with measure_stage("database_connect"):
         return _create_connection()
@@ -95,6 +194,10 @@ def _create_connection():
         token = os.getenv("DATABASE_AUTH_TOKEN") or os.getenv("TURSO_AUTH_TOKEN")
         if not url:
             raise ValueError("DATABASE_URL is required when DATABASE_PROVIDER=turso.")
+        if not _is_turso_url(url):
+            raise ValueError(
+                "DATABASE_URL for Turso must use libsql://, turso://, or https://."
+            )
         if not token:
             raise ValueError(
                 "DATABASE_AUTH_TOKEN (or TURSO_AUTH_TOKEN) is required for Turso."
@@ -105,7 +208,7 @@ def _create_connection():
             raise RuntimeError(
                 "Turso provider selected but 'turso_serverless' is not installed."
             ) from exc
-        connection = turso_serverless.connect(url, auth_token=token)
+        connection = _connect_turso_with_timeout(turso_serverless, url, token)
 
     try:
         # Foreign key enforcement is connection scoped in SQLite-compatible DBs.

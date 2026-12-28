@@ -31,6 +31,7 @@ from app.services.document_processor import (
 from app.services.rag_service import generate_embeddings
 from app.services.performance import measure_stage
 from app.services.storage import (
+    StorageConfigurationError,
     StorageError,
     build_document_key,
     get_storage,
@@ -79,6 +80,11 @@ async def _delete_failed_upload_object(storage_locator: str) -> bool:
             storage = storage_for_locator(storage_locator)
             await run_in_threadpool(storage.delete, storage_locator)
             return True
+        except StorageConfigurationError:
+            logger.warning(
+                "Skipping incomplete upload object cleanup because storage is misconfigured."
+            )
+            return False
         except Exception:
             if attempt == 2:
                 logger.exception(
@@ -101,14 +107,19 @@ async def cleanup_failed_upload(
     storage_locator: str | None,
     owner_id: str,
 ) -> None:
-    """Remove incomplete document records and uploaded files."""
+    """Remove incomplete document records and uploaded files without masking errors."""
+    try:
+        if storage_locator and not await _delete_failed_upload_object(storage_locator):
+            # Keep the processing row as a recovery reference if the private
+            # object could not be removed.
+            return
 
-    if storage_locator and not await _delete_failed_upload_object(storage_locator):
-        # Keep the processing row as a recovery reference if the private
-        # object could not be removed.
-        return
-
-    await _delete_failed_upload_record(document_id, owner_id)
+        await _delete_failed_upload_record(document_id, owner_id)
+    except Exception:
+        logger.exception(
+            "Unexpected failure during incomplete upload cleanup for document %s.",
+            document_id,
+        )
 
 
 @router.post(
@@ -210,7 +221,7 @@ async def upload_documents(
             # client-supplied filename as a path component.
             storage = get_storage()
             object_key = build_document_key(document_id, extension)
-            storage_locator = storage.locator(object_key)
+            candidate_locator = storage.locator(object_key)
             await run_in_threadpool(
                 storage.put,
                 object_key,
@@ -218,8 +229,10 @@ async def upload_documents(
                 mimetypes.guess_type(safe_name)[0] or "application/octet-stream",
             )
             if storage.provider == "local":
-                storage_locator = storage._path_for_key(object_key)
-                storage_locator = str(storage_locator)
+                candidate_locator = str(storage._path_for_key(object_key))
+            # Only track storage_locator after put() succeeds so cleanup never
+            # attempts to delete an object that was never persisted.
+            storage_locator = candidate_locator
 
             # Create document database record.
             await run_in_threadpool(
@@ -328,6 +341,40 @@ async def upload_documents(
                     "filename": safe_name,
                     "error": "Document processing failed.",
                 })
+
+        except StorageConfigurationError:
+            logger.exception(
+                "Document storage is not configured properly for upload: %s",
+                safe_name,
+            )
+
+            await cleanup_failed_upload(
+                document_id,
+                storage_locator,
+                user["id"],
+            )
+
+            errors.append({
+                "filename": safe_name,
+                "error": "Document storage is temporarily unavailable. Please try again later.",
+            })
+
+        except StorageError:
+            logger.exception(
+                "Document storage operation failed for upload: %s",
+                safe_name,
+            )
+
+            await cleanup_failed_upload(
+                document_id,
+                storage_locator,
+                user["id"],
+            )
+
+            errors.append({
+                "filename": safe_name,
+                "error": "Unable to store your document right now. Please try again.",
+            })
 
         except Exception:
             logger.exception(
