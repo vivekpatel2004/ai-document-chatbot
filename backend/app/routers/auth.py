@@ -116,7 +116,7 @@ def login(request: LoginRequest):
     email = request.email.strip().lower()
     user = database.fetch_one("SELECT * FROM users WHERE email = ? COLLATE NOCASE", (email,))
     if not user or not _password_matches(request.password, user["password_hash"]):
-        raise HTTPException(401, "Email or password is incorrect.")
+        raise HTTPException(401, "Invalid email or password.")
     return _auth_response(user)
 
 

@@ -60,6 +60,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .primary-action svg { width: 16px; height: 16px; }
 .primary-action.full { width: 100%; height: 47px; margin-top: 3px; }
 .primary-action.full span { margin-left: auto; font-size: 18px; }
+.form-status { display: flex; align-items: center; gap: 9px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line)); border-radius: 8px; background: color-mix(in srgb, var(--accent) 8%, var(--surface)); color: var(--text); font-size: 12px; line-height: 1.4; }
+.inline-spinner { width: 14px; height: 14px; flex: 0 0 auto; border: 2px solid color-mix(in srgb, var(--accent) 30%, transparent); border-top-color: var(--accent); border-radius: 50%; animation: auth-spin .75s linear infinite; }
+@keyframes auth-spin { to { transform: rotate(360deg); } }
 .form-error { padding: 10px 12px; border: 1px solid color-mix(in srgb,var(--danger) 32%,transparent); border-radius: 8px; background: color-mix(in srgb,var(--danger) 8%,transparent); color: var(--danger); font-size: 12px; line-height: 1.5; }
 .auth-switch { margin: 24px 0 0; color: var(--muted); text-align: center; font-size: 12px; }
 .auth-switch button { padding: 2px 0; color: var(--accent); font-weight: 700; }

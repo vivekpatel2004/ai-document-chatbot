@@ -33,6 +33,7 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [authBusy, setAuthBusy] = useState(false);
+  const [authStatus, setAuthStatus] = useState('');
   const [authError, setAuthError] = useState('');
   const [page, setPage] = useState<Page>('chat');
   const [drawer, setDrawer] = useState(false);
@@ -50,6 +51,8 @@ export default function App() {
   const pickerRef = useRef<HTMLInputElement>(null);
   const workspaceToken = useRef(0);
   const documentsRequestToken = useRef(0);
+  const authSubmitInFlight = useRef(false);
+  const authAbortRef = useRef<AbortController | null>(null);
 
   const title = chat.history.find((item) => item.id === chat.conversationId)?.title ?? (chat.docs[0]?.filename ? `Chat about ${chat.docs[0].filename}` : 'New chat');
   const hasMessages = chat.messages.length > 0;
@@ -116,16 +119,54 @@ export default function App() {
     if (user) void loadDocuments();
   }, [user, chat.conversationId, loadDocuments]);
 
+  useEffect(() => {
+    return () => {
+      authAbortRef.current?.abort();
+    };
+  }, []);
+
   const handleAuth = async (event: FormEvent) => {
     event.preventDefault();
-    setAuthError(''); setAuthBusy(true);
+    if (authSubmitInFlight.current) return;
+
+    authSubmitInFlight.current = true;
+    const controller = new AbortController();
+    authAbortRef.current = controller;
+
+    setAuthError('');
+    setAuthBusy(true);
+    setAuthStatus(authMode === 'signup' ? 'Creating your account…' : 'Signing in…');
+
+    const options = {
+      signal: controller.signal,
+      onWaiting: () => {
+        if (!controller.signal.aborted) {
+          setAuthStatus('Connecting… Please wait a moment.');
+        }
+      },
+    };
+
     try {
       const signedIn = authMode === 'signup'
-        ? await signup(authName, authEmail, authPassword)
-        : await login(authEmail, authPassword);
-      setUser(signedIn); setPage('chat');
-    } catch (error) { setAuthError(getErrorMessage(error)); }
-    finally { setAuthBusy(false); }
+        ? await signup(authName, authEmail, authPassword, options)
+        : await login(authEmail, authPassword, options);
+      if (!controller.signal.aborted) {
+        setUser(signedIn);
+        setPage('dashboard');
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        const message = getErrorMessage(error);
+        if (message) setAuthError(message);
+      }
+    } finally {
+      if (authAbortRef.current === controller) {
+        authAbortRef.current = null;
+      }
+      authSubmitInFlight.current = false;
+      setAuthBusy(false);
+      setAuthStatus('');
+    }
   };
 
   const signOut = async () => {
@@ -178,7 +219,7 @@ export default function App() {
 
   if (!authChecked) return <div className="boot-screen"><div className="brand-mark"><FileIcon /></div><span>Preparing your workspace…</span></div>;
 
-  if (!user) return <AuthPage mode={authMode} setMode={(mode) => { setAuthMode(mode); setAuthError(''); }} name={authName} setName={setAuthName} email={authEmail} setEmail={setAuthEmail} password={authPassword} setPassword={setAuthPassword} error={authError} busy={authBusy} onSubmit={handleAuth} />;
+  if (!user) return <AuthPage mode={authMode} setMode={(mode) => { if (authBusy) return; setAuthMode(mode); setAuthError(''); }} name={authName} setName={setAuthName} email={authEmail} setEmail={setAuthEmail} password={authPassword} setPassword={setAuthPassword} error={authError} status={authStatus} busy={authBusy} onSubmit={handleAuth} />;
 
   const nav = (next: Page) => { setPage(next); setDrawer(false); };
   const openDocumentChat = (doc: UploadedDocument) => {

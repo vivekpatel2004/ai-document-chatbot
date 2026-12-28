@@ -26,11 +26,20 @@ const apiUrl = (path: string): string =>
 const TOKEN_KEY = 'auth_token';
 
 const DEFAULT_TIMEOUT_MS = 20_000;
+const AUTH_TIMEOUT_MS = 25_000;
 const CHAT_TIMEOUT_MS = 120_000;
 const UPLOAD_TIMEOUT_MS = 120_000;
 const TOOL_TIMEOUT_MS = 55_000;
 const HEALTH_TIMEOUT_MS = 6_000;
 const MAX_GET_RETRIES = 2;
+const MAX_HEALTH_RETRIES = 4;
+
+export class ServiceUnavailableError extends Error {
+  constructor(message = 'Unable to connect right now. Please try again shortly.') {
+    super(message);
+    this.name = 'ServiceUnavailableError';
+  }
+}
 
 export const getToken = (): string | null => {
   try {
@@ -174,46 +183,160 @@ http.interceptors.response.use(
 
 let pendingHealthCheck: Promise<boolean> | null = null;
 
-export async function checkHealth(): Promise<boolean> {
-  if (pendingHealthCheck) return pendingHealthCheck;
+export async function checkHealth(signal?: AbortSignal): Promise<boolean> {
+  if (pendingHealthCheck && !signal) return pendingHealthCheck;
 
-  pendingHealthCheck = (async () => {
+  const run = (async () => {
     try {
       const response = await http.get<{ success?: boolean; status?: string }>('/api/health', {
         timeout: HEALTH_TIMEOUT_MS,
+        signal,
       });
       return response.status >= 200 && response.status < 300 && response.data?.success !== false;
     } catch (error) {
+      if (isAbortError(error)) throw error;
       console.warn('Service availability check failed:', error);
       return false;
-    } finally {
-      pendingHealthCheck = null;
     }
   })();
 
-  return pendingHealthCheck;
+  if (!signal) {
+    pendingHealthCheck = run.finally(() => {
+      pendingHealthCheck = null;
+    });
+    return pendingHealthCheck;
+  }
+
+  return run;
+}
+
+export async function waitForServiceReady(options: {
+  signal?: AbortSignal;
+  maxAttempts?: number;
+  onWaiting?: () => void;
+} = {}): Promise<boolean> {
+  const { signal, maxAttempts = MAX_HEALTH_RETRIES, onWaiting } = options;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (signal?.aborted) {
+      throw new DOMException('Request cancelled', 'AbortError');
+    }
+
+    const ready = await checkHealth(signal);
+    if (ready) return true;
+
+    if (attempt === 0) {
+      onWaiting?.();
+    }
+
+    if (attempt + 1 < maxAttempts) {
+      const delay = backoffDelay(attempt);
+      console.warn(
+        `Service not ready yet; retrying availability check in ${delay}ms (attempt ${attempt + 1}/${maxAttempts - 1})`
+      );
+      await wait(delay, signal);
+    }
+  }
+
+  return false;
+}
+
+function isTransientAuthError(error: unknown): boolean {
+  if (!axios.isAxiosError(error) || axios.isCancel(error)) return false;
+  if (!error.response) {
+    return error.code !== 'ERR_CANCELED';
+  }
+  const status = error.response.status;
+  return status === 408 || status === 502 || status === 503 || status === 504;
 }
 
 /* ---------------- Auth ---------------- */
 
-export async function signup(name: string, email: string, password: string) {
-  const { data } = await http.post<{ token: string; user: import('../types').User }>(
-    '/api/auth/signup',
-    { name, email, password }
-  );
-  resetUnauthorizedState();
-  setToken(data.token);
-  return data.user;
+export interface AuthRequestOptions {
+  signal?: AbortSignal;
+  onWaiting?: () => void;
 }
 
-export async function login(email: string, password: string) {
-  const { data } = await http.post<{ token: string; user: import('../types').User }>(
-    '/api/auth/login',
-    { email, password }
-  );
-  resetUnauthorizedState();
-  setToken(data.token);
-  return data.user;
+export async function signup(
+  name: string,
+  email: string,
+  password: string,
+  options: AuthRequestOptions = {}
+) {
+  const ready = await waitForServiceReady({
+    signal: options.signal,
+    onWaiting: options.onWaiting,
+  });
+  if (!ready) {
+    throw new ServiceUnavailableError();
+  }
+
+  try {
+    const { data } = await http.post<{ token: string; user: import('../types').User }>(
+      '/api/auth/signup',
+      { name, email, password },
+      { timeout: AUTH_TIMEOUT_MS, signal: options.signal }
+    );
+    resetUnauthorizedState();
+    setToken(data.token);
+    return data.user;
+  } catch (error) {
+    if (isTransientAuthError(error)) {
+      throw new ServiceUnavailableError();
+    }
+    throw error;
+  }
+}
+
+export async function login(
+  email: string,
+  password: string,
+  options: AuthRequestOptions = {}
+) {
+  const ready = await waitForServiceReady({
+    signal: options.signal,
+    onWaiting: options.onWaiting,
+  });
+  if (!ready) {
+    throw new ServiceUnavailableError();
+  }
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const { data } = await http.post<{ token: string; user: import('../types').User }>(
+        '/api/auth/login',
+        { email, password },
+        { timeout: AUTH_TIMEOUT_MS, signal: options.signal }
+      );
+      resetUnauthorizedState();
+      setToken(data.token);
+      return data.user;
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+
+      // Never retry invalid credentials, validation errors, or rate limits.
+      if (!isTransientAuthError(error)) {
+        throw error;
+      }
+
+      if (attempt === 0) {
+        options.onWaiting?.();
+        const recovered = await waitForServiceReady({
+          signal: options.signal,
+          maxAttempts: 2,
+          onWaiting: options.onWaiting,
+        });
+        if (!recovered) {
+          throw new ServiceUnavailableError();
+        }
+        continue;
+      }
+
+      throw new ServiceUnavailableError();
+    }
+  }
+
+  throw new ServiceUnavailableError();
 }
 
 export async function fetchCurrentUser() {
@@ -261,6 +384,10 @@ export function getErrorMessage(error: unknown): string {
     return '';
   }
 
+  if (error instanceof ServiceUnavailableError) {
+    return error.message;
+  }
+
   if (axios.isAxiosError(error)) {
     const axiosError = error as AxiosError<{
       detail?: string;
@@ -269,6 +396,9 @@ export function getErrorMessage(error: unknown): string {
     }>;
 
     if (axiosError.code === 'ECONNABORTED') {
+      if (isAuthEndpoint(axiosError.config?.url)) {
+        return 'Unable to connect right now. Please try again shortly.';
+      }
       return 'This is taking longer than expected. Please try again.';
     }
 
@@ -278,6 +408,9 @@ export function getErrorMessage(error: unknown): string {
       const serverMessage = data?.detail || data?.message || data?.error;
 
       if (status === 401) {
+        if (axiosError.config?.url?.includes('/api/auth/login')) {
+          return 'Invalid email or password.';
+        }
         return sanitizeMessage(serverMessage, 'Your session has expired. Please sign in again.');
       }
       if (status === 403) {
@@ -300,6 +433,9 @@ export function getErrorMessage(error: unknown): string {
       }
       if (status >= 500) {
         console.error('Server error response:', status, serverMessage);
+        if (isAuthEndpoint(axiosError.config?.url)) {
+          return 'Unable to connect right now. Please try again shortly.';
+        }
         return 'Something went wrong. Please try again.';
       }
 
@@ -307,7 +443,7 @@ export function getErrorMessage(error: unknown): string {
     }
 
     console.error('Network error:', axiosError.message);
-    return 'Unable to complete your request. Please check your connection and try again.';
+    return 'Unable to connect right now. Please try again shortly.';
   }
 
   if (error instanceof TypeError) {
