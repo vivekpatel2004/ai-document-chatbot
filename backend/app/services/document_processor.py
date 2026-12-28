@@ -21,10 +21,10 @@ def _max_file_size_bytes() -> int:
                 return mb * 1024 * 1024
         except ValueError:
             pass
-    return 25 * 1024 * 1024
+    return 10 * 1024 * 1024
 
 
-MAX_FILE_SIZE = _max_file_size_bytes()  # Default 25 MB; set MAX_UPLOAD_FILE_SIZE_MB for Vercel (e.g. 4)
+MAX_FILE_SIZE = _max_file_size_bytes()  # Default 10 MB; overridable via MAX_UPLOAD_FILE_SIZE_MB
 
 DEFAULT_CHUNK_SIZE = 1000
 DEFAULT_CHUNK_OVERLAP = 200
@@ -75,8 +75,53 @@ def clean_text(text: str) -> str:
     return text.strip()
 
 
+def _ocr_pdf_pages_with_gemini(page_images: list[tuple[int, bytes]]) -> dict[int, str]:
+    """Extract text from scanned PDF page PNGs using Gemini multimodal API."""
+    if not page_images:
+        return {}
+    api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        return {}
+
+    try:
+        from google import genai
+        from google.genai import types
+    except ImportError:
+        return {}
+
+    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    extracted: dict[int, str] = {}
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=25_000),
+    )
+    try:
+        # Process up to 12 scanned pages so serverless execution stays within limits.
+        for page_number, png_bytes in page_images[:12]:
+            try:
+                response = client.models.generate_content(
+                    model=model,
+                    contents=[
+                        types.Part.from_bytes(data=png_bytes, mime_type="image/png"),
+                        (
+                            "Extract all readable text, tables, headings, and values from this document page "
+                            "accurately as plain text. Do not add commentary or summarize."
+                        ),
+                    ],
+                )
+                text = clean_text(getattr(response, "text", "") or "")
+                if text:
+                    extracted[page_number] = text
+            except Exception:
+                continue
+    finally:
+        client.close()
+    return extracted
+
+
 def extract_pdf(file_path: str | Path) -> list[dict[str, Any]]:
-    pages = []
+    pages_by_number: dict[int, str] = {}
+    scanned_candidates: list[tuple[int, bytes]] = []
 
     try:
         with fitz.open(str(file_path)) as pdf:
@@ -86,13 +131,15 @@ def extract_pdf(file_path: str | Path) -> list[dict[str, Any]]:
                 )
 
             for page_index, page in enumerate(pdf):
+                page_number = page_index + 1
                 text = clean_text(page.get_text("text"))
 
                 if text:
-                    pages.append({
-                        "page_number": page_index + 1,
-                        "text": text,
-                    })
+                    pages_by_number[page_number] = text
+                elif len(scanned_candidates) < 12:
+                    # Render image-only / scanned page for Gemini OCR fallback.
+                    pix = page.get_pixmap(dpi=150)
+                    scanned_candidates.append((page_number, pix.tobytes("png")))
 
     except DocumentProcessingError:
         raise
@@ -101,10 +148,18 @@ def extract_pdf(file_path: str | Path) -> list[dict[str, Any]]:
             "Unable to read this PDF file. Please check that it is valid and not corrupted."
         ) from exc
 
+    if scanned_candidates and not pages_by_number:
+        ocr_pages = _ocr_pdf_pages_with_gemini(scanned_candidates)
+        pages_by_number.update(ocr_pages)
+
+    pages = [
+        {"page_number": num, "text": pages_by_number[num]}
+        for num in sorted(pages_by_number)
+    ]
+
     if not pages:
         raise DocumentProcessingError(
-            "No readable text found in PDF. "
-            "Scanned PDFs require OCR support."
+            "No readable text found in this PDF. Please upload a clearer document."
         )
 
     return pages

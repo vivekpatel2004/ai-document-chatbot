@@ -27,6 +27,10 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+class ProfileUpdateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
 def _password_hash(password: str, salt: bytes | None = None) -> str:
     salt = salt or secrets.token_bytes(16)
     digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1)
@@ -123,6 +127,15 @@ def login(request: LoginRequest):
 @router.get("/me")
 def current_user(user: dict = Depends(get_current_user)):
     return {"success": True, "user": user}
+
+
+@router.patch("/me")
+def update_profile(request: ProfileUpdateRequest, user: dict = Depends(get_current_user)):
+    name = request.name.strip()
+    if not name:
+        raise HTTPException(422, "Name is required.")
+    database.execute("UPDATE users SET name = ? WHERE id = ?", (name, user["id"]))
+    return {"success": True, "user": {**user, "name": name}}
 
 
 @router.post("/logout")

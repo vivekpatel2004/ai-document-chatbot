@@ -400,6 +400,13 @@ export async function fetchCurrentUser() {
   return data.user;
 }
 
+export async function updateProfile(name: string): Promise<import('../types').User> {
+  const { data } = await http.patch<{ user: import('../types').User }>('/api/auth/me', {
+    name,
+  });
+  return data.user;
+}
+
 export async function logout() {
   const token = getToken();
   setToken(null);
@@ -557,10 +564,77 @@ export function normalizeSources(
 
 /* ---------------- Documents ---------------- */
 
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const DIRECT_R2_THRESHOLD_BYTES = 4 * 1024 * 1024;
+
 export async function uploadDocument(
   file: File,
   chatId: ID | null
 ): Promise<UploadResponse> {
+  if (file.size > MAX_UPLOAD_BYTES) {
+    return {
+      success: false,
+      message: 'File exceeds the 10 MB limit.',
+      documents: [],
+      errors: [{ filename: file.name, error: 'File exceeds the maximum size of 10 MB.' }],
+      total_uploaded: 0,
+      total_failed: 1,
+    };
+  }
+
+  // Use direct-to-R2 presigned upload for files > 4 MB to bypass Vercel's 4.5 MB body limit.
+  if (file.size > DIRECT_R2_THRESHOLD_BYTES) {
+    try {
+      const { data: presign } = await http.post<{
+        success: boolean;
+        direct_upload: boolean;
+        document_id?: string;
+        object_key?: string;
+        upload_url?: string;
+        content_type?: string;
+      }>('/api/documents/presign', {
+        filename: file.name,
+        file_size: file.size,
+        content_type: file.type || undefined,
+      });
+
+      if (presign.direct_upload && presign.upload_url && presign.document_id && presign.object_key) {
+        const putRes = await fetch(presign.upload_url, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': presign.content_type || 'application/octet-stream',
+          },
+          body: file,
+        });
+        if (!putRes.ok) {
+          throw new Error('Unable to upload file to storage.');
+        }
+
+        const { data: completed } = await http.post<UploadResponse>(
+          '/api/documents/complete-upload',
+          {
+            document_id: presign.document_id,
+            object_key: presign.object_key,
+            filename: file.name,
+            file_size: file.size,
+            conversation_id: chatId ? String(chatId) : null,
+          },
+          { timeout: UPLOAD_TIMEOUT_MS }
+        );
+        return completed;
+      }
+    } catch (error) {
+      return {
+        success: false,
+        message: 'Document upload failed.',
+        documents: [],
+        errors: [{ filename: file.name, error: getErrorMessage(error) }],
+        total_uploaded: 0,
+        total_failed: 1,
+      };
+    }
+  }
+
   const form = new FormData();
   form.append('files', file);
 

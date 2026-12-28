@@ -17,6 +17,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import Response
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.services import database
@@ -408,6 +409,196 @@ async def upload_documents(
         "total_uploaded": len(uploaded_documents),
         "total_failed": len(errors),
     }
+
+
+class PresignUploadRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    file_size: int = Field(gt=0)
+    content_type: str | None = None
+
+
+class CompletePresignedUploadRequest(BaseModel):
+    document_id: str = Field(min_length=16, max_length=64)
+    object_key: str = Field(min_length=1, max_length=512)
+    filename: str = Field(min_length=1, max_length=255)
+    file_size: int = Field(gt=0)
+    conversation_id: str | None = None
+
+
+@router.post("/presign")
+async def presign_document_upload(
+    request: PresignUploadRequest,
+    user: dict = Depends(get_current_user),
+):
+    """Issue a direct-to-R2 presigned PUT URL so files up to 10 MB bypass Vercel's 4.5 MB body limit."""
+    del user  # Auth enforced by dependency.
+    safe_name = Path(request.filename or "").name
+    valid, message = validate_file(safe_name, request.file_size)
+    if not valid:
+        raise HTTPException(status_code=400, detail=message)
+
+    storage = get_storage()
+    if storage.provider != "r2":
+        return {"success": False, "direct_upload": False}
+
+    document_id = str(uuid.uuid4())
+    extension = Path(safe_name).suffix.lower()
+    object_key = build_document_key(document_id, extension)
+    content_type = (
+        request.content_type
+        or mimetypes.guess_type(safe_name)[0]
+        or "application/octet-stream"
+    )
+    try:
+        upload_url = await run_in_threadpool(
+            storage.client.generate_presigned_url,
+            "put_object",
+            Params={
+                "Bucket": storage.bucket,
+                "Key": object_key,
+                "ContentType": content_type,
+            },
+            ExpiresIn=300,
+        )
+    except Exception:
+        logger.exception("Failed to generate presigned upload URL.")
+        return {"success": False, "direct_upload": False}
+
+    return {
+        "success": True,
+        "direct_upload": True,
+        "document_id": document_id,
+        "object_key": object_key,
+        "upload_url": upload_url,
+        "content_type": content_type,
+    }
+
+
+@router.post("/complete-upload", status_code=status.HTTP_201_CREATED)
+async def complete_presigned_upload(
+    request: CompletePresignedUploadRequest,
+    user: dict = Depends(get_current_user),
+):
+    """Process a document already uploaded directly to R2 via presigned URL."""
+    safe_name = Path(request.filename or "").name
+    valid, message = validate_file(safe_name, request.file_size)
+    if not valid:
+        raise HTTPException(status_code=400, detail=message)
+
+    if request.conversation_id:
+        conversation = await run_in_threadpool(database.get_conversation, request.conversation_id)
+        if not conversation or conversation.get("owner_id") != user["id"]:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+
+    extension = Path(safe_name).suffix.lower()
+    expected_key = build_document_key(request.document_id, extension)
+    if request.object_key != expected_key:
+        raise HTTPException(status_code=400, detail="Invalid upload object key.")
+
+    storage = get_storage()
+    storage_locator = storage.locator(expected_key)
+
+    try:
+        content = await run_in_threadpool(storage.read, storage_locator)
+        actual_size = len(content)
+        valid_size, size_msg = validate_file(safe_name, actual_size)
+        if not valid_size:
+            await cleanup_failed_upload(request.document_id, storage_locator, user["id"])
+            raise HTTPException(status_code=400, detail=size_msg)
+
+        content_hash = await run_in_threadpool(
+            lambda: hashlib.sha256(content).hexdigest()
+        )
+        existing = await run_in_threadpool(
+            database.find_document_by_hash,
+            user["id"], content_hash, actual_size,
+        )
+        if existing:
+            # Remove duplicate newly-uploaded R2 object and reuse existing doc.
+            await run_in_threadpool(storage.delete, storage_locator)
+            if existing.get("status") != "processed":
+                raise HTTPException(
+                    status_code=409,
+                    detail="An identical document is already being processed or is unavailable.",
+                )
+            if request.conversation_id:
+                await run_in_threadpool(
+                    database.attach_document_to_conversation,
+                    existing["id"],
+                    request.conversation_id,
+                    user["id"],
+                )
+            return {
+                "success": True,
+                "message": "Documents uploaded successfully.",
+                "documents": [public_document(existing)],
+                "errors": [],
+                "total_uploaded": 1,
+                "total_failed": 0,
+            }
+
+        await run_in_threadpool(
+            database.create_document,
+            document_id=request.document_id,
+            conversation_id=request.conversation_id,
+            filename=safe_name,
+            file_type=extension.lstrip("."),
+            file_size=actual_size,
+            file_path=storage_locator,
+            owner_id=user["id"],
+            content_hash=content_hash,
+        )
+
+        with measure_stage("document_parsing"):
+            with storage.processing_path(storage_locator, content) as processing_path:
+                processed = await run_in_threadpool(process_document, processing_path)
+
+        chunks = processed["chunks"]
+        if not chunks:
+            raise DocumentProcessingError("Document contains no searchable chunks.")
+
+        chunk_texts = [chunk["content"] for chunk in chunks]
+        with measure_stage("embedding"):
+            embeddings = await run_in_threadpool(generate_embeddings, chunk_texts)
+
+        if len(embeddings) != len(chunks):
+            raise RuntimeError("Embedding count does not match chunk count.")
+
+        await run_in_threadpool(
+            database.add_chunks,
+            request.document_id,
+            chunks,
+            [embedding.tobytes() for embedding in embeddings],
+            document_status=(processed["total_pages"], processed["total_chunks"]),
+        )
+
+        doc_payload = {
+            "id": request.document_id,
+            "conversation_id": request.conversation_id,
+            "filename": safe_name,
+            "file_type": extension.lstrip("."),
+            "file_size": actual_size,
+            "status": "processed",
+            "total_pages": processed["total_pages"],
+            "total_chunks": processed["total_chunks"],
+        }
+        return {
+            "success": True,
+            "message": "Documents uploaded successfully.",
+            "documents": [doc_payload],
+            "errors": [],
+            "total_uploaded": 1,
+            "total_failed": 0,
+        }
+    except HTTPException:
+        raise
+    except DocumentProcessingError as exc:
+        await cleanup_failed_upload(request.document_id, storage_locator, user["id"])
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("Presigned upload completion failed: %s", safe_name)
+        await cleanup_failed_upload(request.document_id, storage_locator, user["id"])
+        raise HTTPException(status_code=500, detail="Document processing failed.")
 
 
 @router.get("/")
