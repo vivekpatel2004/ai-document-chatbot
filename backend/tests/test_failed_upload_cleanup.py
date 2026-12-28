@@ -133,6 +133,24 @@ class FailedUploadCleanupTests(unittest.TestCase):
 
         asyncio.run(run_cleanup())
 
+    def test_storage_config_error_skips_object_delete_retries(self):
+        async def run_cleanup():
+            with patch.object(
+                documents,
+                "storage_for_locator",
+                side_effect=documents.StorageConfigurationError("misconfigured"),
+            ) as resolve, patch.object(
+                documents.database, "delete_document"
+            ) as delete_record, patch.object(documents.asyncio, "sleep") as sleep:
+                await documents.cleanup_failed_upload(
+                    "doc-6", "r2:documents/doc-6/file.pdf", "owner-6"
+                )
+            resolve.assert_called_once()
+            delete_record.assert_not_called()
+            sleep.assert_not_awaited()
+
+        asyncio.run(run_cleanup())
+
 
 if __name__ == "__main__":
     unittest.main()

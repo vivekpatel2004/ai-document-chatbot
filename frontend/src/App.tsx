@@ -117,7 +117,7 @@ export default function App() {
 
   useEffect(() => {
     if (user) void loadDocuments();
-  }, [user, chat.conversationId, loadDocuments]);
+  }, [user, loadDocuments]);
 
   useEffect(() => {
     return () => {

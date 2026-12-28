@@ -78,6 +78,12 @@ This repository is configured to deploy both the React + Vite frontend and the P
   - `SKIP_STARTUP_DB_INIT=true` (optional after schema migration to reduce cold-start latency)
   - `FRONTEND_URL` (only needed if serving the frontend from additional origins)
 
+### Health Endpoints
+
+- `GET /api/health/live` — Instant process liveness check (never calls DB, R2, or Gemini).
+- `GET /api/health/ready` — Readiness check for database connectivity (5s healthy cache) and storage configuration (no network call to R2/Gemini); returns HTTP `503` if degraded.
+- `GET /api/health` — Backward-compatible health check with a 15s healthy cache to avoid redundant DB round trips while still returning `503` on failures.
+
 ### Known Vercel Serverless Limitations
 
 - **Request body limit (4.5 MB):** Vercel Serverless Functions cap incoming request payloads at 4.5 MB. For larger PDFs/DOCX files (up to 25 MB), either use direct-to-R2/B2 presigned uploads or host the FastAPI backend on a container service (Render, Cloud Run, Railway) and set `VITE_API_BASE_URL`.

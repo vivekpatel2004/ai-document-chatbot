@@ -105,6 +105,74 @@ def _sqlite_path() -> Path:
     return Path(url)
 
 
+def _turso_http_timeout() -> float:
+    raw = os.getenv("TURSO_HTTP_TIMEOUT_SECONDS", "").strip()
+    if raw:
+        try:
+            value = float(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    return 10.0
+
+
+def _connect_turso_with_timeout(turso_serverless, url: str, auth_token: str):
+    """Connect to Turso with a per-session urllib timeout (no global patching)."""
+    timeout = _turso_http_timeout()
+    if not hasattr(turso_serverless, "Connection"):
+        return turso_serverless.connect(url, auth_token=auth_token)
+
+    try:
+        import http.client
+        import json
+        import urllib.error
+        import urllib.request
+        from turso_serverless.session import ProtocolError, Session
+    except ImportError:
+        return turso_serverless.connect(url, auth_token=auth_token)
+
+    class _TimeoutSession(Session):
+        def __init__(self, target_url: str, token: str, request_timeout: float) -> None:
+            super().__init__(target_url, auth_token=token)
+            self._timeout = request_timeout
+
+        def _post(self, path: str, body: dict) -> bytes:
+            full_url = f"{self._base_url}{path}"
+            data = json.dumps(body, allow_nan=False).encode("utf-8")
+            req = urllib.request.Request(
+                full_url, data=data, headers=self._headers(), method="POST"
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                    return resp.read()
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8", errors="replace")
+                self._reset_stream()
+                message = None
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        for key in ("error", "message"):
+                            if isinstance(parsed.get(key), str):
+                                message = parsed[key]
+                                break
+                except ValueError:
+                    pass
+                if message is not None:
+                    raise ProtocolError(f"HTTP status {exc.code}: {message}") from None
+                raise ProtocolError(f"HTTP status {exc.code}") from None
+            except urllib.error.URLError as exc:
+                self._reset_stream()
+                raise ProtocolError(f"request to {full_url} failed: {exc.reason}") from None
+            except (http.client.HTTPException, OSError) as exc:
+                self._reset_stream()
+                raise ProtocolError(f"request to {full_url} failed: {exc!r}") from None
+
+    session = _TimeoutSession(url, auth_token, timeout)
+    return turso_serverless.Connection(session)
+
+
 def _open_connection():
     with measure_stage("database_connect"):
         return _create_connection()
@@ -140,7 +208,7 @@ def _create_connection():
             raise RuntimeError(
                 "Turso provider selected but 'turso_serverless' is not installed."
             ) from exc
-        connection = turso_serverless.connect(url, auth_token=token)
+        connection = _connect_turso_with_timeout(turso_serverless, url, token)
 
     try:
         # Foreign key enforcement is connection scoped in SQLite-compatible DBs.

@@ -157,6 +157,41 @@ class DatabaseConnectionTests(unittest.TestCase):
             provider, target, source = db_connection.connection_target()
             self.assertEqual((provider, target, source), ("Turso", "preview-db.turso.io", "DATABASE_URL"))
 
+    def test_turso_timeout_session_passes_timeout_to_urlopen(self):
+        import io
+        import json
+        import turso_serverless
+        import urllib.request
+
+        captured = {}
+
+        class FakeResponse:
+            def __init__(self, payload: bytes):
+                self._buf = io.BytesIO(payload)
+
+            def read(self):
+                return self._buf.read()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            captured["timeout"] = timeout
+            return FakeResponse(json.dumps({"results": []}).encode("utf-8"))
+
+        with patch.dict(os.environ, {"TURSO_HTTP_TIMEOUT_SECONDS": "7.5"}), patch.object(
+            urllib.request, "urlopen", side_effect=fake_urlopen
+        ):
+            conn = db_connection._connect_turso_with_timeout(
+                turso_serverless, "libsql://timeout-test.turso.io", "test-token"
+            )
+            conn._session._post("/v3/pipeline", {"requests": []})
+
+        self.assertEqual(captured["timeout"], 7.5)
+
     def test_turso_provider_uses_dbapi_connection_contract(self):
         path = Path(tempfile.gettempdir()) / f"turso-dbapi-contract-{os.getpid()}.sqlite3"
         for suffix in ("", "-wal", "-shm"):

@@ -183,33 +183,87 @@ http.interceptors.response.use(
 
 /* ---------------- Health check ---------------- */
 
+const HEALTH_CACHE_TTL_MS = 10_000;
 let pendingHealthCheck: Promise<boolean> | null = null;
+let pendingLiveCheck: Promise<boolean> | null = null;
+let lastHealthyAt = 0;
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Request cancelled', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException('Request cancelled', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      }
+    );
+  });
+}
+
+export async function checkLive(signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) {
+    throw new DOMException('Request cancelled', 'AbortError');
+  }
+  if (!pendingLiveCheck) {
+    pendingLiveCheck = (async () => {
+      try {
+        const response = await http.get<{ success?: boolean; status?: string }>('/api/health/live', {
+          timeout: HEALTH_TIMEOUT_MS,
+        });
+        return response.status >= 200 && response.status < 300 && response.data?.success !== false;
+      } catch {
+        return false;
+      }
+    })().finally(() => {
+      pendingLiveCheck = null;
+    });
+  }
+  return raceWithSignal(pendingLiveCheck, signal);
+}
 
 export async function checkHealth(signal?: AbortSignal): Promise<boolean> {
-  if (pendingHealthCheck && !signal) return pendingHealthCheck;
-
-  const run = (async () => {
-    try {
-      const response = await http.get<{ success?: boolean; status?: string }>('/api/health', {
-        timeout: HEALTH_TIMEOUT_MS,
-        signal,
-      });
-      return response.status >= 200 && response.status < 300 && response.data?.success !== false;
-    } catch (error) {
-      if (isAbortError(error)) throw error;
-      console.warn('Service availability check failed:', error);
-      return false;
-    }
-  })();
-
-  if (!signal) {
-    pendingHealthCheck = run.finally(() => {
+  if (signal?.aborted) {
+    throw new DOMException('Request cancelled', 'AbortError');
+  }
+  if (Date.now() - lastHealthyAt < HEALTH_CACHE_TTL_MS) {
+    return true;
+  }
+  if (!pendingHealthCheck) {
+    pendingHealthCheck = (async () => {
+      try {
+        const response = await http.get<{ success?: boolean; status?: string }>('/api/health', {
+          timeout: HEALTH_TIMEOUT_MS,
+        });
+        const healthy =
+          response.status >= 200 &&
+          response.status < 300 &&
+          response.data?.success !== false;
+        lastHealthyAt = healthy ? Date.now() : 0;
+        return healthy;
+      } catch (error) {
+        if (isAbortError(error)) {
+          throw error;
+        }
+        lastHealthyAt = 0;
+        console.warn('Service availability check failed:', error);
+        return false;
+      }
+    })().finally(() => {
       pendingHealthCheck = null;
     });
-    return pendingHealthCheck;
   }
-
-  return run;
+  return raceWithSignal(pendingHealthCheck, signal);
 }
 
 export async function waitForServiceReady(options: {
