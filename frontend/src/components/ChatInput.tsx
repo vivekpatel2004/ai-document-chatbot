@@ -29,8 +29,8 @@ export default function ChatInput({ streaming, uploading, canSend, onSend, onSto
 
   return (
     <div className="input-box">
-      <button className="icon-btn" onClick={onAttach} disabled={uploading || streaming} title="Add documents" aria-label="Add documents">
-        <PaperclipIcon />
+      <button className="icon-btn" onClick={onAttach} disabled={uploading || streaming} title={uploading ? 'Uploading document…' : 'Attach document'} aria-label={uploading ? 'Uploading document' : 'Attach document'}>
+        {uploading ? <span className="inline-spinner" aria-hidden="true" /> : <PaperclipIcon />}
       </button>
       <textarea
         ref={ref}

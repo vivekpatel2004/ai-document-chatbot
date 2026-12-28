@@ -401,10 +401,17 @@ export async function fetchCurrentUser() {
 }
 
 export async function logout() {
+  const token = getToken();
+  setToken(null);
+  if (!token) return;
   try {
-    await http.post('/api/auth/logout');
-  } finally {
-    setToken(null);
+    await http.post(
+      '/api/auth/logout',
+      undefined,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+  } catch {
+    // Best-effort server session cleanup; local sign-out is immediate.
   }
 }
 
@@ -766,7 +773,7 @@ export async function fetchConversations(): Promise<ConversationSummary[]> {
   const data = await getWithRetry<{
     conversations: ConversationSummary[];
     total: number;
-  }>('/api/conversations');
+  }>('/api/conversations/');
 
   return data.conversations ?? [];
 }
