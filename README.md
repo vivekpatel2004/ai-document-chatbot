@@ -36,7 +36,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 npm run dev
 ```
 
-Open <http://localhost:5173>. Sign up, upload a PDF/DOCX/TXT document, select it for a new chat, ask a question, then revisit the conversation from Chat History. Use the conversation export control to download TXT, Markdown, or PDF.
+Open <http://localhost:3000>. Vite automatically proxies `/api/*` requests to `http://127.0.0.1:8000` in development. Sign up, upload a PDF/DOCX/TXT document, select it for a new chat, ask a question, then revisit the conversation from Chat History. Use the conversation export control to download PDF, DOCX, Markdown, or TXT.
 
 ## Environment and services
 
@@ -57,11 +57,36 @@ docker compose up --build
 
 The frontend is at <http://localhost>, the API at <http://localhost:8000>, and the health endpoint is `/api/health`. Compose passes the backend configuration from `backend/.env`; the example file defaults to SQLite and local uploads. Set those providers to `sqlite`/`local` for local-only development, or to `turso`/`r2` to deliberately use hosted services. Do not rely on container files for production persistence.
 
-## Deployment
+## Deployment (Vercel Full-Stack: Frontend + FastAPI Backend)
 
-The frontend can be deployed as a Vite static site on Vercel; set its root directory to `frontend`, build command to `npm run build`, output directory to `dist`, and set `VITE_API_BASE_URL` to the public backend URL. Deploy the FastAPI service separately, such as a Docker web service on Render or Cloud Run. Set Turso and B2/Gemini secrets in the backend platform's secret/environment settings and set `FRONTEND_URL` to the deployed frontend origin.
+This repository is configured to deploy both the React + Vite frontend and the Python FastAPI backend in a single Vercel project using [`vercel.json`](vercel.json) and [`api/index.py`](api/index.py).
 
-Free plans are suitable for a demo but have quotas and service-specific limits. Render free web services sleep after inactivity and have ephemeral filesystems, so use Turso and B2 for persistence. Vercel Hobby has deployment/build limits. Turso and B2 include free usage subject to published quotas and billing terms. Check current plan terms before launch; see [DEPLOYMENT.md](DEPLOYMENT.md).
+- **API routing:** `/api/*` is routed to the Python Serverless Function (`api/index.py`).
+- **Frontend SPA:** All other routes serve `frontend/dist/index.html`.
+- **Same-origin API URL:** Leave `VITE_API_BASE_URL` empty when deploying both together on Vercel so the frontend calls relative `/api/...` paths.
+- **Required Vercel environment variables (backend secrets — never prefix with `VITE_`):**
+  - `DATABASE_PROVIDER=turso`
+  - `DATABASE_URL=libsql://...`
+  - `DATABASE_AUTH_TOKEN=...`
+  - `GEMINI_API_KEY=...` (or `GOOGLE_API_KEY`)
+  - `STORAGE_PROVIDER=r2`
+  - `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`, `R2_ENDPOINT` (or `R2_ACCOUNT_ID` for Cloudflare R2)
+- **Optional serverless tuning variables:**
+  - `GEMINI_MODEL` (default configured in `backend/app/services/llm_service.py`)
+  - `LLM_REQUEST_TIMEOUT_SECONDS` (defaults to `55` on Vercel, `120` locally)
+  - `MAX_UPLOAD_FILE_SIZE_MB` (recommended `4` on Vercel Serverless Functions; default `25` locally)
+  - `SKIP_STARTUP_DB_INIT=true` (optional after schema migration to reduce cold-start latency)
+  - `FRONTEND_URL` (only needed if serving the frontend from additional origins)
+
+### Known Vercel Serverless Limitations
+
+- **Request body limit (4.5 MB):** Vercel Serverless Functions cap incoming request payloads at 4.5 MB. For larger PDFs/DOCX files (up to 25 MB), either use direct-to-R2/B2 presigned uploads or host the FastAPI backend on a container service (Render, Cloud Run, Railway) and set `VITE_API_BASE_URL`.
+- **Execution timeout:** Configured with `maxDuration: 60` in `vercel.json` (subject to your Vercel plan limit). Very large documents with many chunks to embed may exceed serverless timeouts.
+- **Ephemeral filesystem:** `DATABASE_PROVIDER=sqlite` and `STORAGE_PROVIDER=local` do not persist on Vercel. Always use Turso and S3-compatible object storage (R2/B2) in production.
+- **Per-instance memory caches:** In-memory document metadata caches, fallback embedding caches, and per-process embedding rate limiters are not shared across concurrent serverless instances.
+- **Python bundle size:** Monitor the first deployment bundle size against Vercel's 250 MB unzipped function limit (`pymupdf`, `numpy`, `boto3`, `reportlab`, `google-genai`, `python-docx`).
+
+See [DEPLOYMENT.md](DEPLOYMENT.md) for alternative split deployments and operations guidance.
 
 ## Checks
 

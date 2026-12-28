@@ -37,6 +37,7 @@ export default function ExportMenu({ onExport, disabled, label = 'Export', compa
       {open && (
         <div className="menu" role="menu">
           <button role="menuitem" onClick={() => { setOpen(false); onExport('pdf'); }}>Download PDF</button>
+          <button role="menuitem" onClick={() => { setOpen(false); onExport('docx'); }}>Download DOCX</button>
           <button role="menuitem" onClick={() => { setOpen(false); onExport('md'); }}>Download Markdown</button>
           <button role="menuitem" onClick={() => { setOpen(false); onExport('txt'); }}>Download TXT</button>
         </div>

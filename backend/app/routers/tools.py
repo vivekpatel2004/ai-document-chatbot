@@ -1,5 +1,6 @@
 
 import logging
+import re
 
 from fastapi import APIRouter, Depends, HTTPException
 from starlette.concurrency import run_in_threadpool
@@ -292,6 +293,22 @@ Do not assume that missing information means the documents disagree.
         )
 
 
+def _parse_suggestion_questions(raw_text: str) -> list[str]:
+    """Extract clean standalone questions from a numbered/bulleted LLM list."""
+    questions: list[str] = []
+    seen: set[str] = set()
+    for line in (raw_text or "").splitlines():
+        cleaned = re.sub(r"^\s*(?:\d+[.)]\s*|[-*•]\s*)", "", line).strip()
+        if not cleaned or len(cleaned) < 5:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        questions.append(cleaned)
+    return questions[:8]
+
+
 @router.post("/suggestions")
 async def generate_suggestions(request: SuggestionRequest, user: dict = Depends(get_current_user)):
     try:
@@ -322,10 +339,12 @@ Rules:
             context,
             request,
         )
+        questions = _parse_suggestion_questions(suggestions)
 
         return {
             "success": True,
             "suggestions": suggestions,
+            "questions": questions,
             "documents": [
                 document["filename"] for document in documents
             ],

@@ -1,8 +1,22 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
+const devApiTarget = process.env.VITE_DEV_API_TARGET || 'http://127.0.0.1:8000';
+
 export default defineConfig({
   plugins: [react()],
-  server: { port: 3000, host: true }, // purana port 3000, to CORS aur docker-compose same rahenge
-  preview: { port: 3000, host: true },
+  server: {
+    port: 3000,
+    host: true,
+    proxy: {
+      '/api': {
+        target: devApiTarget,
+        changeOrigin: true,
+      },
+    },
+  },
+  preview: {
+    port: 3000,
+    host: true,
+  },
 });

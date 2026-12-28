@@ -355,7 +355,8 @@ export function useChat() {
     (botId: string, error: unknown) => {
       if (isAbortError(error)) return;
 
-      const errorMessage = `❌ Error: ${getErrorMessage(error)}`;
+      const text = getErrorMessage(error);
+      if (!text) return;
 
       setMessages((previous) =>
         previous.map((message) => {
@@ -364,8 +365,8 @@ export function useChat() {
           return {
             ...message,
             content: message.content
-              ? `${message.content}\n\n${errorMessage}`
-              : errorMessage,
+              ? `${message.content}\n\n${text}`
+              : text,
             error: true,
           };
         })

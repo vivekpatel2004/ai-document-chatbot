@@ -18,7 +18,13 @@ OPENAI_URL = "https://api.openai.com/v1/chat/completions"
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 
-REQUEST_TIMEOUT = 120.0
+DEFAULT_REQUEST_TIMEOUT = 55.0 if os.getenv("VERCEL") else 120.0
+try:
+    REQUEST_TIMEOUT = float(os.getenv("LLM_REQUEST_TIMEOUT_SECONDS", DEFAULT_REQUEST_TIMEOUT))
+    if REQUEST_TIMEOUT <= 0:
+        REQUEST_TIMEOUT = DEFAULT_REQUEST_TIMEOUT
+except ValueError:
+    REQUEST_TIMEOUT = DEFAULT_REQUEST_TIMEOUT
 _shared_http_client: Optional[httpx.AsyncClient] = None
 
 
