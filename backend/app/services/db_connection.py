@@ -29,11 +29,42 @@ _request_connection: ContextVar["_RequestConnection | None"] = ContextVar(
 )
 
 
+TURSO_URL_SCHEMES = {"libsql", "turso", "https"}
+
+
+def _is_vercel() -> bool:
+    return bool(os.getenv("VERCEL", "").strip())
+
+
+def _is_turso_url(url: str) -> bool:
+    return urlsplit(url.strip()).scheme.lower() in TURSO_URL_SCHEMES
+
+
 def _provider() -> str:
-    provider = os.getenv("DATABASE_PROVIDER", "sqlite").strip().lower()
-    if provider in {"sqlite", "turso", "libsql"}:
-        return "turso" if provider in {"turso", "libsql"} else "sqlite"
-    raise ValueError("DATABASE_PROVIDER must be 'sqlite' or 'turso'.")
+    raw_provider = os.getenv("DATABASE_PROVIDER", "").strip().lower()
+    if raw_provider in {"turso", "libsql"}:
+        return "turso"
+    if raw_provider == "sqlite":
+        if _is_vercel():
+            raise ValueError(
+                "DATABASE_PROVIDER=sqlite is not supported on Vercel. "
+                "Set DATABASE_PROVIDER=turso with DATABASE_URL and DATABASE_AUTH_TOKEN."
+            )
+        return "sqlite"
+    if raw_provider:
+        raise ValueError("DATABASE_PROVIDER must be 'sqlite' or 'turso'.")
+
+    # DATABASE_PROVIDER is unset or empty.
+    url = os.getenv("DATABASE_URL", "").strip()
+    if url and _is_turso_url(url):
+        return "turso"
+    if _is_vercel():
+        raise ValueError(
+            "Database configuration is missing on Vercel. "
+            "Set DATABASE_PROVIDER=turso, a Turso DATABASE_URL (libsql://, turso://, or https://), "
+            "and DATABASE_AUTH_TOKEN."
+        )
+    return "sqlite"
 
 
 def current_provider() -> str:
@@ -95,6 +126,10 @@ def _create_connection():
         token = os.getenv("DATABASE_AUTH_TOKEN") or os.getenv("TURSO_AUTH_TOKEN")
         if not url:
             raise ValueError("DATABASE_URL is required when DATABASE_PROVIDER=turso.")
+        if not _is_turso_url(url):
+            raise ValueError(
+                "DATABASE_URL for Turso must use libsql://, turso://, or https://."
+            )
         if not token:
             raise ValueError(
                 "DATABASE_AUTH_TOKEN (or TURSO_AUTH_TOKEN) is required for Turso."

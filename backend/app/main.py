@@ -85,13 +85,14 @@ async def lifespan(app: FastAPI):
                     target,
                     source,
                 )
-            if os.getenv("SKIP_STARTUP_DB_INIT", "").strip().lower() in {"1", "true", "yes"}:
-                logger.info("Skipping startup DB init (SKIP_STARTUP_DB_INIT enabled).")
-            else:
-                init_db()
-                logger.info("Database initialized successfully.")
-        except Exception:
-            logger.exception("Database initialization failed.")
+            init_db()
+            logger.info("Database initialized successfully.")
+        except Exception as exc:
+            logger.exception(
+                "Database initialization failed (runtime=%s, error_type=%s).",
+                "vercel" if os.getenv("VERCEL") else "local",
+                type(exc).__name__,
+            )
             raise
         yield
     finally:
