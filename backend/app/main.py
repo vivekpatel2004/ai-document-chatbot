@@ -44,6 +44,7 @@ from app.services.database import init_db
 from app.services.db_connection import (
     RequestDatabaseSessionMiddleware,
     connection_target,
+    get_connection,
 )
 from app.services.performance import PerformanceLoggingMiddleware
 from app.routers import (
@@ -84,8 +85,11 @@ async def lifespan(app: FastAPI):
                     target,
                     source,
                 )
-            init_db()
-            logger.info("Database initialized successfully.")
+            if os.getenv("SKIP_STARTUP_DB_INIT", "").strip().lower() in {"1", "true", "yes"}:
+                logger.info("Skipping startup DB init (SKIP_STARTUP_DB_INIT enabled).")
+            else:
+                init_db()
+                logger.info("Database initialized successfully.")
         except Exception:
             logger.exception("Database initialization failed.")
             raise
@@ -112,12 +116,18 @@ app = FastAPI(
 # CORS configuration
 # --------------------------------------------------
 
-DEFAULT_FRONTEND_ORIGINS = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "http://10.188.37.22:3000",
-    "http://172.22.208.1:3000",
-]
+is_vercel = bool(os.getenv("VERCEL"))
+
+DEFAULT_FRONTEND_ORIGINS = (
+    []
+    if is_vercel
+    else [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
+)
 
 configured_origins = os.getenv("FRONTEND_URL", "")
 
@@ -129,6 +139,18 @@ frontend_origins.update(
     if origin.strip()
 )
 
+for vercel_host in (
+    os.getenv("VERCEL_URL", ""),
+    os.getenv("VERCEL_BRANCH_URL", ""),
+    os.getenv("VERCEL_PROJECT_PRODUCTION_URL", ""),
+):
+    host = vercel_host.strip().rstrip("/")
+    if host:
+        if host.startswith(("http://", "https://")):
+            frontend_origins.add(host)
+        else:
+            frontend_origins.add(f"https://{host}")
+
 allowed_origins = sorted(frontend_origins)
 
 logger.info("Allowed frontend origins: %s", allowed_origins)
@@ -137,9 +159,9 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["Content-Disposition"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "X-Requested-With"],
+    expose_headers=["Content-Disposition", "X-Conversation-Id"],
     max_age=600,
 )
 app.add_middleware(RequestDatabaseSessionMiddleware)
@@ -196,11 +218,29 @@ async def root():
 
 @app.get("/api/health", tags=["Health"])
 async def health_check():
-    return {
-        "success": True,
-        "status": "healthy",
-        "service": "AI Document Chatbot API",
-    }
+    from starlette.concurrency import run_in_threadpool
+
+    def _ping_db() -> None:
+        with get_connection() as conn:
+            conn.execute("SELECT 1").fetchone()
+
+    try:
+        await run_in_threadpool(_ping_db)
+        return {
+            "success": True,
+            "status": "healthy",
+            "service": "AI Document Chatbot API",
+        }
+    except Exception:
+        logger.exception("Health check database ping failed.")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "success": False,
+                "status": "degraded",
+                "service": "AI Document Chatbot API",
+            },
+        )
 
 # --------------------------------------------------
 # HTTP exception handler
@@ -221,6 +261,6 @@ async def global_exception_handler(
         status_code=500,
         content={
             "success": False,
-            "message": "An unexpected server error occurred.",
+            "message": "Something went wrong. Please try again.",
         },
     )

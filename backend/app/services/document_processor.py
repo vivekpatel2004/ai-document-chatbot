@@ -1,16 +1,30 @@
 
+import os
 import re
 import uuid
 from pathlib import Path
 from typing import Any
 
-import fitz
+import pymupdf as fitz
 from docx import Document as DocxDocument
 
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt"}
 
-MAX_FILE_SIZE = 25 * 1024 * 1024  # 25 MB
+
+def _max_file_size_bytes() -> int:
+    raw = os.getenv("MAX_UPLOAD_FILE_SIZE_MB", "").strip()
+    if raw:
+        try:
+            mb = int(raw)
+            if mb > 0:
+                return mb * 1024 * 1024
+        except ValueError:
+            pass
+    return 25 * 1024 * 1024
+
+
+MAX_FILE_SIZE = _max_file_size_bytes()  # Default 25 MB; set MAX_UPLOAD_FILE_SIZE_MB for Vercel (e.g. 4)
 
 DEFAULT_CHUNK_SIZE = 1000
 DEFAULT_CHUNK_OVERLAP = 200
@@ -39,7 +53,8 @@ def validate_file(
         return False, "File is empty."
 
     if file_size > MAX_FILE_SIZE:
-        return False, "File exceeds the maximum size of 25 MB."
+        max_mb = max(1, round(MAX_FILE_SIZE / (1024 * 1024)))
+        return False, f"File exceeds the maximum size of {max_mb} MB."
 
     return True, "File is valid."
 
@@ -83,7 +98,7 @@ def extract_pdf(file_path: str | Path) -> list[dict[str, Any]]:
         raise
     except Exception as exc:
         raise DocumentProcessingError(
-            f"Unable to read PDF: {exc}"
+            "Unable to read this PDF file. Please check that it is valid and not corrupted."
         ) from exc
 
     if not pages:
@@ -136,7 +151,7 @@ def extract_docx(file_path: str | Path) -> list[dict[str, Any]]:
         raise
     except Exception as exc:
         raise DocumentProcessingError(
-            f"Unable to read DOCX: {exc}"
+            "Unable to read this DOCX file. Please check that it is valid and not corrupted."
         ) from exc
 
 
@@ -164,7 +179,7 @@ def extract_txt(file_path: str | Path) -> list[dict[str, Any]]:
             raise
         except Exception as exc:
             raise DocumentProcessingError(
-                f"Unable to read TXT: {exc}"
+                "Unable to read this text file. Please try another file."
             ) from exc
 
     raise DocumentProcessingError(
