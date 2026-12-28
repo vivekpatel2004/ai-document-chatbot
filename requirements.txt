@@ -1,0 +1,3 @@
+# Root requirements file for Vercel Python Functions (@vercel/python).
+# Keeps dependencies in sync with backend/requirements.txt without duplication.
+-r backend/requirements.txt
