@@ -18,9 +18,9 @@ interface Props {
 }
 
 export default function WorkspaceSidebar({ page, user, open, history, historyError, historyLoading, conversationId, onNavigate, onNewChat, onOpenConversation, onSignOut }: Props) {
-  const item = (target: Page, label: string, glyph: string) => <button className={`nav-item ${page === target ? 'active' : ''}`} onClick={() => onNavigate(target)}><span className="nav-glyph">{glyph}</span>{label}</button>;
+  const item = (target: Page, label: string, glyph: string) => <button className={`nav-item ${page === target ? 'active' : ''}`} aria-current={page === target ? 'page' : undefined} onClick={() => onNavigate(target)}><span className="nav-glyph" aria-hidden="true">{glyph}</span>{label}</button>;
   return <>
-    <div className={`drawer-scrim ${open ? 'visible' : ''}`} onClick={() => onNavigate(page)} />
+    <div className={`drawer-scrim ${open ? 'visible' : ''}`} aria-hidden={!open} onClick={() => onNavigate(page)} />
     <aside className={`app-sidebar ${open ? 'drawer-open' : ''}`}>
       <div className="sidebar-brand"><div className="brand"><span className="brand-mark"><FileIcon /></span><span>AI Document Chatbot</span></div><span className="workspace-label">WORKSPACE</span></div>
       <button className="new-chat-button" onClick={onNewChat}><span>＋</span> New chat</button>

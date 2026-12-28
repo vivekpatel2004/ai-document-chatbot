@@ -10,7 +10,19 @@ import AuthPage from './pages/AuthPage';
 import { useChat } from './hooks/useChat';
 import WorkspaceSidebar from './components/WorkspaceSidebar';
 import ExportMenu from './components/ExportMenu';
-import { deleteDocument, downloadExport, fetchAllDocuments, fetchCurrentUser, getErrorMessage, getToken, login, logout, setToken, signup } from './services/api';
+import {
+  deleteDocument,
+  downloadExport,
+  fetchAllDocuments,
+  fetchCurrentUser,
+  getErrorMessage,
+  getToken,
+  login,
+  logout,
+  setToken,
+  setUnauthorizedHandler,
+  signup,
+} from './services/api';
 import type { ExportFormat, UploadedDocument, User } from './types';
 
 type Page = 'dashboard' | 'chat' | 'documents' | 'history' | 'settings';
@@ -28,6 +40,7 @@ export default function App() {
   const [documents, setDocuments] = useState<UploadedDocument[]>([]);
   const [docsBusy, setDocsBusy] = useState(true);
   const [documentsError, setDocumentsError] = useState('');
+  const [dragActive, setDragActive] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
   const [exportBusy, setExportBusy] = useState(false);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
@@ -48,13 +61,34 @@ export default function App() {
 
   useEffect(() => {
     if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 5000);
+    const duration = notice.kind === 'error' ? 7000 : 4500;
+    const timer = window.setTimeout(() => setNotice(null), duration);
     return () => window.clearTimeout(timer);
   }, [notice]);
 
   useEffect(() => {
+    setUnauthorizedHandler((message) => {
+      workspaceToken.current += 1;
+      documentsRequestToken.current += 1;
+      chat.resetWorkspace();
+      setUser(null);
+      setDocuments([]);
+      setDocumentsError('');
+      setDocsBusy(false);
+      setNotice(null);
+      setAuthMode('login');
+      setAuthError(message);
+      setPage('chat');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [chat.resetWorkspace]);
+
+  useEffect(() => {
     if (!getToken()) { setAuthChecked(true); return; }
-    fetchCurrentUser().then(setUser).catch(() => setToken(null)).finally(() => setAuthChecked(true));
+    fetchCurrentUser()
+      .then(setUser)
+      .catch(() => setToken(null))
+      .finally(() => setAuthChecked(true));
   }, []);
 
   const loadDocuments = useCallback(async () => {
@@ -72,9 +106,11 @@ export default function App() {
     }
   }, []);
 
+  const { refreshHistory } = chat;
+
   useEffect(() => {
-    if (user) void chat.refreshHistory();
-  }, [user]);
+    if (user) void refreshHistory();
+  }, [user, refreshHistory]);
 
   useEffect(() => {
     if (user) void loadDocuments();
@@ -107,9 +143,18 @@ export default function App() {
     if (ownerToken !== workspaceToken.current) return;
     await loadDocuments();
     if (ownerToken !== workspaceToken.current) return;
-    if (result.errors.length) setNotice({ kind: 'error', message: `${result.errors[0].filename}: ${result.errors[0].error}` });
-    else if (result.uploaded) setNotice({ kind: 'success', message: 'Document uploaded successfully.' });
-    else setNotice({ kind: 'error', message: 'No document could be uploaded.' });
+    if (result.errors.length) {
+      setNotice({ kind: 'error', message: `${result.errors[0].filename}: ${result.errors[0].error}` });
+    } else if (result.uploaded) {
+      setNotice({
+        kind: 'success',
+        message: result.uploaded === 1
+          ? 'Document uploaded successfully.'
+          : `${result.uploaded} documents uploaded successfully.`,
+      });
+    } else {
+      setNotice({ kind: 'error', message: 'No document could be uploaded. Please try again.' });
+    }
   };
 
   const exportChat = async (format: ExportFormat) => {
@@ -151,19 +196,39 @@ export default function App() {
     <main className="app-main">
       <header className="app-topbar"><button className="mobile-menu" onClick={() => setDrawer(true)} aria-label="Open navigation"><MenuIcon /></button><div className="breadcrumb"><span>AI Document Chatbot</span><b>/</b><strong>{page === 'chat' ? title : ({ dashboard: 'Overview', documents: 'Documents', history: 'Chat history', settings: 'Settings' } as Record<Page,string>)[page]}</strong></div><div className="topbar-tools"><button className="theme-toggle" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`} title="Toggle theme"><span>{theme === 'dark' ? '☼' : '☾'}</span></button><button className="top-avatar" onClick={() => nav('settings')} aria-label="Account settings">{user.name.slice(0,1).toUpperCase()}</button></div></header>
       <input ref={pickerRef} type="file" hidden multiple accept=".pdf,.docx,.txt" onChange={(event) => { const files = Array.from(event.target.files ?? []); if (files.length) void handleUpload(files); event.target.value = ''; }} />
-      {notice && <div className={`toast ${notice.kind}`} role={notice.kind === 'error' ? 'alert' : 'status'}>{notice.message}<button onClick={() => setNotice(null)} aria-label="Dismiss notification">×</button></div>}
-      {page === 'dashboard' && <section className="page-content dashboard-page"><div className="page-title-row"><div><span className="eyebrow">OVERVIEW</span><h1>Your workspace</h1><p>Your documents and recent conversations.</p></div></div>
+      {notice && <div className={`toast ${notice.kind}`} role={notice.kind === 'error' ? 'alert' : 'status'} aria-live="polite">{notice.message}<button onClick={() => setNotice(null)} aria-label="Dismiss notification">×</button></div>}
+      {page === 'dashboard' && <section className="page-content dashboard-page"><div className="page-title-row"><div><span className="eyebrow">OVERVIEW</span><h1>Your workspace</h1><p>Your documents and recent conversations.</p></div><button className="primary-action" onClick={() => pickerRef.current?.click()} disabled={chat.uploading}>{chat.uploading ? 'Uploading…' : '＋ Upload document'}</button></div>
         <div className="overview-grid">
           <section className="overview-section"><div className="section-heading"><div><h2>Recent documents</h2><p>Open a document to continue its chat.</p></div><button className="text-action" onClick={() => nav('documents')}>All documents →</button></div>
-            {documentsError ? <p className="form-error" role="alert">{documentsError}</p> : docsBusy ? <p className="loading-copy">Loading documents…</p> : documents.length ? <div className="overview-list">{documents.slice(0,5).map((doc) => <button className="overview-row" key={doc.id} onClick={() => openDocumentChat(doc)} disabled={doc.status !== 'processed'}><span className="file-badge">{doc.file_type.toUpperCase()}</span><span><b>{doc.filename}</b><small>{doc.status === 'processed' ? `${doc.total_pages ? `${doc.total_pages} pages` : 'Text document'} · ${formatDate(doc.created_at)}` : doc.status}</small></span><span className="card-arrow">→</span></button>)}</div> : <div className="quiet-empty">No documents uploaded yet.</div>}
+            {documentsError ? <p className="form-error" role="alert">{documentsError}</p> : docsBusy ? <div className="skeleton-list" aria-busy="true" aria-label="Loading documents"><div className="skeleton-row" /><div className="skeleton-row" /><div className="skeleton-row" /></div> : documents.length ? <div className="overview-list">{documents.slice(0,5).map((doc) => <button className="overview-row" key={doc.id} onClick={() => openDocumentChat(doc)} disabled={doc.status !== 'processed'}><span className="file-badge">{doc.file_type.toUpperCase()}</span><span><b>{doc.filename}</b><small>{doc.status === 'processed' ? `${doc.total_pages ? `${doc.total_pages} pages` : 'Text document'} · ${formatDate(doc.created_at)}` : doc.status}</small></span><span className="card-arrow">→</span></button>)}</div> : <div className="empty-card"><b>No documents yet</b><p>Upload a PDF, DOCX, or TXT file to start asking questions.</p><button className="secondary-action" onClick={() => pickerRef.current?.click()}>Upload document</button></div>}
           </section>
           <section className="overview-section"><div className="section-heading"><div><h2>Recent conversations</h2><p>Pick up where you left off.</p></div><button className="text-action" onClick={() => nav('history')}>All chats →</button></div>
-            {chat.historyError ? <p className="form-error" role="alert">{chat.historyError}</p> : chat.historyLoading && !chat.history.length ? <p className="loading-copy">Loading conversations…</p> : chat.history.length ? <div className="overview-list">{chat.history.slice(0,5).map((conversation) => <button className="overview-row" key={conversation.id} onClick={() => openHistoryConversation(conversation.id)}><span className="conversation-icon">◷</span><span><b>{conversation.title}</b><small>{conversation.message_count ?? 0} messages · {formatDate(conversation.updated_at || conversation.created_at)}</small></span><span className="card-arrow">→</span></button>)}</div> : <div className="quiet-empty">No conversations yet.</div>}
+            {chat.historyError ? <p className="form-error" role="alert">{chat.historyError}</p> : chat.historyLoading && !chat.history.length ? <div className="skeleton-list" aria-busy="true" aria-label="Loading conversations"><div className="skeleton-row" /><div className="skeleton-row" /><div className="skeleton-row" /></div> : chat.history.length ? <div className="overview-list">{chat.history.slice(0,5).map((conversation) => <button className="overview-row" key={conversation.id} onClick={() => openHistoryConversation(conversation.id)}><span className="conversation-icon">◷</span><span><b>{conversation.title}</b><small>{conversation.message_count ?? 0} messages · {formatDate(conversation.updated_at || conversation.created_at)}</small></span><span className="card-arrow">→</span></button>)}</div> : <div className="empty-card"><b>No conversations yet</b><p>Select a document and ask your first question.</p><button className="secondary-action" onClick={() => { chat.newChat(); nav('chat'); }}>Start a chat</button></div>}
           </section>
         </div>
       </section>}
-      {page === 'documents' && <section className="page-content"><div className="page-title-row"><div><span className="eyebrow">YOUR LIBRARY</span><h1>Documents</h1><p>Choose a document to chat about it. Attach new files from New Chat.</p></div></div>{documentsError && <p className="form-error" role="alert">{documentsError}</p>}{docsBusy && <p className="loading-copy">Updating your library…</p>}{documents.length ? <div className="library-list">{documents.map((doc) => <div className="library-row" key={doc.id}><span className="file-badge">{doc.file_type.toUpperCase().slice(0,4)}</span><span className="library-meta"><b>{doc.filename}</b><small>{doc.file_size ? formatSize(doc.file_size) : '—'} · {formatDate(doc.created_at)} · {doc.status}</small></span><button className="secondary-action" onClick={() => openDocumentChat(doc)} disabled={doc.status !== 'processed'}>Chat with document</button><button className="delete-action" onClick={() => setConfirmation({ title: 'Delete document?', description: `“${doc.filename}” and its searchable content will be deleted.`, actionLabel: 'Delete document', onConfirm: () => removeDocument(doc) })} aria-label={`Delete ${doc.filename}`}>×</button></div>)}</div> : !docsBusy && !documentsError && <div className="quiet-empty">Your library is empty.</div>}</section>}
-      {page === 'history' && <section className="page-content"><div className="page-title-row"><div><span className="eyebrow">YOUR WORK</span><h1>Chat history</h1><p>All your document conversations in one place.</p></div></div>{chat.historyError && <p className="form-error" role="alert">{chat.historyError}</p>}{chat.historyLoading && !chat.history.length ? <p className="loading-copy">Loading conversations…</p> : chat.history.length ? <div className="history-list">{chat.history.map((item) => <div className="history-row-wrap" key={item.id}><button className="history-row" onClick={() => openHistoryConversation(item.id)}><span className="conversation-icon">◷</span><span className="history-meta"><b>{item.title}</b><small>{item.message_count ?? 0} messages · {formatDate(item.updated_at || item.created_at)}</small></span><span className="row-count">{item.document_count ?? 0} docs</span><span className="card-arrow">→</span></button><button className="history-delete" aria-label={`Delete ${item.title}`} title="Delete conversation" onClick={() => setConfirmation({ title: 'Delete conversation?', description: `“${item.title}” and its messages will be deleted. Uploaded documents stay in your library.`, actionLabel: 'Delete conversation', onConfirm: async () => { await chat.deleteChat(item.id); await loadDocuments(); } })}>×</button></div>)}</div> : !chat.historyError && <div className="quiet-empty">No conversations yet.</div>}</section>}
+      {page === 'documents' && <section className="page-content"><div className="page-title-row"><div><span className="eyebrow">YOUR LIBRARY</span><h1>Documents</h1><p>Upload PDF, DOCX, or TXT files and choose one to start chatting.</p></div><button className="primary-action" onClick={() => pickerRef.current?.click()} disabled={chat.uploading}>{chat.uploading ? 'Uploading…' : '＋ Upload document'}</button></div>
+        <button
+          type="button"
+          className={`drop-zone library-drop-zone ${dragActive ? 'drag-active' : ''}`}
+          disabled={chat.uploading}
+          onClick={() => pickerRef.current?.click()}
+          onDragOver={(event) => { event.preventDefault(); setDragActive(true); }}
+          onDragLeave={() => setDragActive(false)}
+          onDrop={(event) => {
+            event.preventDefault();
+            setDragActive(false);
+            const dropped = Array.from(event.dataTransfer.files ?? []);
+            if (dropped.length) void handleUpload(dropped);
+          }}
+        >
+          <span className="upload-symbol" aria-hidden="true">{chat.uploading ? '…' : '↑'}</span>
+          <b>{chat.uploading ? 'Processing your document…' : 'Drop files here or click to upload'}</b>
+          <small>Supports PDF, DOCX, and TXT</small>
+        </button>
+        {documentsError && <p className="form-error" role="alert">{documentsError}</p>}
+        {docsBusy && !documents.length ? <div className="skeleton-list" aria-busy="true" aria-label="Loading documents"><div className="skeleton-row" /><div className="skeleton-row" /><div className="skeleton-row" /></div> : documents.length ? <div className="library-list">{documents.map((doc) => <div className="library-row" key={doc.id}><span className="file-badge">{doc.file_type.toUpperCase().slice(0,4)}</span><span className="library-meta"><b>{doc.filename}</b><small>{doc.file_size ? formatSize(doc.file_size) : '—'} · {formatDate(doc.created_at)} · {doc.status}</small></span><button className="secondary-action" onClick={() => openDocumentChat(doc)} disabled={doc.status !== 'processed'}>Chat with document</button><button className="delete-action" onClick={() => setConfirmation({ title: 'Delete document?', description: `“${doc.filename}” and its searchable content will be deleted.`, actionLabel: 'Delete document', onConfirm: () => removeDocument(doc) })} aria-label={`Delete ${doc.filename}`}>×</button></div>)}</div> : !docsBusy && !documentsError && <div className="quiet-empty">Your library is empty. Upload a file above to get started.</div>}</section>}
+      {page === 'history' && <section className="page-content"><div className="page-title-row"><div><span className="eyebrow">YOUR WORK</span><h1>Chat history</h1><p>All your document conversations in one place.</p></div><button className="secondary-action" onClick={() => { chat.newChat(); nav('chat'); }}>＋ New chat</button></div>{chat.historyError && <p className="form-error" role="alert">{chat.historyError}</p>}{chat.historyLoading && !chat.history.length ? <div className="skeleton-list" aria-busy="true" aria-label="Loading conversations"><div className="skeleton-row" /><div className="skeleton-row" /><div className="skeleton-row" /></div> : chat.history.length ? <div className="history-list">{chat.history.map((item) => <div className="history-row-wrap" key={item.id}><button className="history-row" onClick={() => openHistoryConversation(item.id)}><span className="conversation-icon">◷</span><span className="history-meta"><b>{item.title}</b><small>{item.message_count ?? 0} messages · {formatDate(item.updated_at || item.created_at)}</small></span><span className="row-count">{item.document_count ?? 0} docs</span><span className="card-arrow">→</span></button><button className="history-delete" aria-label={`Delete ${item.title}`} title="Delete conversation" onClick={() => setConfirmation({ title: 'Delete conversation?', description: `“${item.title}” and its messages will be deleted. Uploaded documents stay in your library.`, actionLabel: 'Delete conversation', onConfirm: async () => { await chat.deleteChat(item.id); await loadDocuments(); } })}>×</button></div>)}</div> : !chat.historyError && <div className="empty-card"><b>No conversations yet</b><p>Start a chat about any document to see it here.</p><button className="primary-action" onClick={() => { chat.newChat(); nav('chat'); }}>Start a chat</button></div>}</section>}
       {page === 'settings' && <section className="page-content"><div className="page-title-row"><div><span className="eyebrow">PREFERENCES</span><h1>Settings</h1><p>Manage your account and workspace appearance.</p></div></div><div className="settings-card"><div className="settings-section"><span className="settings-icon">◉</span><div><h2>Profile</h2><p>Your account information</p></div></div><div className="settings-fields"><label>Full name<input readOnly value={user.name} /></label><label>Email address<input readOnly value={user.email} /></label></div><div className="settings-section setting-divider"><span className="settings-icon">◐</span><div><h2>Appearance</h2><p>Choose how this application looks.</p></div></div><div className="appearance-row"><span><b>Theme</b><small>Your preference is saved in this browser.</small></span><div className="segmented"><button className={theme === 'light' ? 'selected' : ''} onClick={() => setTheme('light')}>☼ Light</button><button className={theme === 'dark' ? 'selected' : ''} onClick={() => setTheme('dark')}>☾ Dark</button></div></div><div className="settings-footer"><button className="danger-button" onClick={() => void signOut()}>Sign out</button></div></div></section>}
       {page === 'chat' && <div className="chat-page"><div className="chat-toolbar"><label className="chat-select-label"><span>Document</span><select className="document-select" aria-label="Select a document" value={chat.selectedDocumentId ?? ''} onChange={(event) => { const next = documents.find((doc) => doc.id === event.target.value); if (next) chat.selectDocument({ id: next.id, filename: next.filename, pages: next.total_pages }); }}><option value="">Select document</option>{documents.filter((doc) => doc.status === 'processed').map((doc) => <option key={doc.id} value={doc.id}>{doc.filename}</option>)}</select></label>{chat.conversationId && hasMessages && <ExportMenu compact onExport={(format) => void exportChat(format)} disabled={exportBusy} />}</div>
         {hasMessages ? <ChatWindow messages={chat.messages} title={title} /> : <div className="chat-welcome"><h2>{chat.selectedDocumentId ? `Ask about ${documents.find((doc) => doc.id === chat.selectedDocumentId)?.filename ?? chat.docs.find((doc) => doc.id === chat.selectedDocumentId)?.filename}` : 'Attach a document to start chatting'}</h2>{chat.docs.length > 0 && <SuggestionChips items={chat.suggestions.slice(0,4)} onPick={(question) => void chat.send(question)} />}</div>}
